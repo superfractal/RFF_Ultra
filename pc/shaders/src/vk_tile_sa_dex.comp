@@ -1,0 +1,288 @@
+#version 450
+// Created by Gemini 4 Neon on 2026-11-25.
+// Modified by Gemini 4 Neon on 2026-11-27, 2026-11-28
+#include <common.glsl>
+#include <mpa.glsl>
+
+#define DESC_ITERATION 0
+#define DESC_ITERATION_BUFFER_ACCESS writeonly
+#define DESC_RENDER_META 1
+#define DESC_BATCH_RESULT 2
+#define DESC_BATCH_RESULT_ACTIVE_LIST
+
+#include <desc_iteration.glsl>
+#include <desc_render_meta_dex.glsl>
+#include <desc_batch_result.glsl>
+
+#include <utils_complex.glsl>
+#include <utils_perturbation_fp64.glsl>
+
+layout (local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+bool validate_tile_sa(uint deg, double eps, double bailout_safe, double bailout2, dvec2 z_new, double z_new2,
+                      double s_val_v, dvec2 tb[12], dvec2 tw[4], dvec2 u_c[4], out double out_sum_norm) {
+    double sum_norm = 0.0;
+    double sp_k = 1.0;
+    double sp_prev = 1.0;
+    for (uint k = 0u; k < deg; ++k) {
+        sum_norm += length(tb[k]) * sp_k;
+        sp_prev = sp_k;
+        sp_k *= s_val_v;
+    }
+    out_sum_norm = sum_norm;
+    double sum_b = sum_norm * s_val_v;
+    double tail_mag = (deg > 1u && s_val_v > 0.0) ? (length(tb[deg - 1u]) * sp_prev) : 0.0;
+
+    bool safe_esc = (sqrt(z_new2) + sum_b < bailout_safe);
+    double max_err = 0.0;
+    double min_w = 1.0e300lf;
+    for (uint c = 0u; c < 4u; ++c) {
+        if (norm2_double(z_new + s_val_v * tw[c]) >= bailout2) {
+            safe_esc = false;
+        }
+        dvec2 su = u_c[c] * s_val_v;
+        dvec2 acc = tb[deg - 1u];
+        for (uint k = deg - 1u; k > 0u; --k) {
+            acc = complex_mul(acc, su) + tb[k - 1u];
+        }
+        dvec2 tw_sa = complex_mul(acc, u_c[c]);
+        max_err = max(max_err, length(tw_sa - tw[c]));
+        min_w = min(min_w, length(tw[c]));
+    }
+    double min_w_raw = min_w;
+    min_w = max(min_w_raw, 1.0e-15lf);
+    double tb0_mag = length(tb[0]);
+    return safe_esc && tb0_mag > 1.0e-200lf && min_w_raw > 1.0e-200lf &&
+           !isnan(max_err) && !isinf(max_err) && !isnan(tb0_mag) && !isinf(tb0_mag) &&
+           max_err <= eps * min_w && tail_mag <= eps * tb0_mag;
+}
+
+// Per-16x16-tile unit-scaled Series Approximation (exact Dex + FP64) with strided 4-corner validation and interior early-exit.
+void main() {
+    uint tile_id = gl_GlobalInvocationID.x;
+    uint tiles_x = tile_sa.header.tiles_x;
+    uint tiles_y = tile_sa.header.tiles_y;
+    if (tile_sa.header.enabled == 0u || tile_id >= tiles_x * tiles_y) {
+        return;
+    }
+
+    tile_sa.entries[tile_id].skip_iter = 0ul;
+    tile_sa.entries[tile_id].skip_ref_iter = 0ul;
+
+    uint tx = tile_id % tiles_x;
+    uint ty = tile_id / tiles_x;
+    uvec2 extent = uvec2(iteration_info_settings.extent);
+
+    dvec2 mid_off = dvec2(double(tx * 16u) + 7.5, double(ty * 16u) + 7.5) - dvec2(extent) / 2.0;
+    DexComplex dc_mid = dex_complex_add(
+            dex_complex_div(dex_complex_div(dex_complex(mid_off), render_meta.divisor),
+                            dex(render_meta.clarity_multiplier)),
+            render_meta.offset);
+    dex_complex_try_normalize(dc_mid);
+
+    Dex r_tile = dex_div(dex_div(dex(10.606601717798212866), render_meta.divisor),
+                         dex(render_meta.clarity_multiplier));
+    dex_normalize(r_tile);
+
+    const double INV_SQRT2 = 0.7071067811865475244;
+    dvec2 u_c[4];
+    u_c[0] = dvec2(-INV_SQRT2, -INV_SQRT2);
+    u_c[1] = dvec2( INV_SQRT2, -INV_SQRT2);
+    u_c[2] = dvec2(-INV_SQRT2,  INV_SQRT2);
+    u_c[3] = dvec2( INV_SQRT2,  INV_SQRT2);
+
+    bool interior_enabled = (render_meta.interior_detect_enabled & 1u) != 0u;
+    uint deg = clamp(tile_sa.header.degree, 4u, 12u);
+    uint max_steps = tile_sa.header.max_steps;
+    double eps = double(tile_sa.header.eps);
+    double bailout_safe = render_meta.bailout * 0.99;
+    double bailout2 = render_meta.bailout * render_meta.bailout;
+
+    DexComplex dz_mid = dex_complex(dvec2(0.0));
+    uint64_t ref_iter_mid = 0ul;
+    DexComplex cur_orbit = render_meta.orbit[0];
+
+    dvec2 tb[12];
+    dvec2 cp_tb[12];
+    for (uint k = 0u; k < 12u; ++k) {
+        tb[k] = dvec2(0.0);
+        cp_tb[k] = dvec2(0.0);
+    }
+    dvec2 tw[4];
+    for (uint c = 0u; c < 4u; ++c) {
+        tw[c] = dvec2(0.0);
+    }
+
+    DexComplex pdz[8];
+    Dex pdz_rad[8];
+    uint pdz_count = 0u;
+    uint mid_int_hits = 0u;
+
+    Dex scale_s = r_tile;
+    int s_exp = 0;
+
+    uint64_t cp_skip = 0ul;
+    uint64_t cp_ref = 0ul;
+    DexComplex cp_dz_mid = dz_mid;
+    Dex cp_scale_s = r_tile;
+
+    const uint VAL_STRIDE = 16u;
+
+    for (uint step = 1u; step <= max_steps; ++step) {
+        double s_val = (scale_s.exponent >= -1021L && scale_s.exponent <= 1021L) ? ldexp(scale_s.mantissa, int(scale_s.exponent)) : 0.0;
+        double inv_2s = (s_exp <= 1021) ? ldexp(1.0, -s_exp) : 0.0;
+        DexComplex old_z2 = dex_complex_mul(cur_orbit, 2.0);
+        DexComplex old_ptbz = dex_complex_add(old_z2, dz_mid);
+        DexComplex two_zm_dex = dex_complex_add(old_ptbz, dz_mid);
+        Dex two_zm_max = max_dex(two_zm_dex);
+        dex_normalize(two_zm_max);
+        // Stop cleanly before deep periodic underflow wipes two_zm and polynomial coefficients to zero.
+        if (two_zm_max.mantissa > 0.0lf && two_zm_max.exponent < -980L) {
+            break;
+        }
+        dvec2 two_zm = dex_complex_cast(two_zm_dex);
+
+        for (int k = int(deg) - 1; k >= 0; --k) {
+            dvec2 acc = complex_mul(two_zm, tb[k]);
+            int half_k = k >> 1;
+            for (int j = 0; j < half_k; ++j) {
+                acc += 2.0 * complex_mul(tb[j], tb[k - 1 - j]);
+            }
+            if ((k & 1) != 0) {
+                acc += complex_mul(tb[half_k], tb[half_k]);
+            }
+            tb[k] = acc;
+        }
+        tb[0].x += inv_2s;
+
+        for (uint c = 0u; c < 4u; ++c) {
+            dvec2 w = tw[c];
+            tw[c] = complex_mul(two_zm, w) + s_val * complex_mul(w, w) + inv_2s * u_c[c];
+        }
+
+        dz_mid = dex_complex_add(dex_complex_mul(old_ptbz, dz_mid), dc_mid);
+        ++ref_iter_mid;
+        cur_orbit = render_meta.orbit[compress_fp64(u128_from_u64(ref_iter_mid))];
+        DexComplex z_new_dex = dex_complex_add(cur_orbit, dz_mid);
+        bool rebased = false;
+        if (u128_eq(u128_from_u64(ref_iter_mid), render_meta.max_ref_iteration) || dex_lt(max_dex(z_new_dex), max_dex(dz_mid))) {
+            ref_iter_mid = 0ul;
+            dz_mid = z_new_dex;
+            cur_orbit = render_meta.orbit[0];
+            rebased = true;
+        }
+        dex_complex_try_normalize(dz_mid);
+        dvec2 z_new = dex_complex_cast(z_new_dex);
+        double z_new2 = norm2_double(z_new);
+
+        if (z_new2 >= bailout2 || isnan(z_new2)) {
+            break;
+        }
+
+        double n0 = norm2_double(tb[0]);
+        double nl = norm2_double(tb[deg - 1u]);
+        if (n0 > 64.0 || nl > 4096.0 || (step & 3u) == 0u) {
+            int max_m = 0;
+            for (uint k = 0u; k < deg; ++k) {
+                double v = max(abs(tb[k].x), abs(tb[k].y));
+                if (v > 0.0) {
+                    int exp_k = 0;
+                    frexp(v, exp_k);
+                    max_m = max(max_m, exp_k / int(k + 1u));
+                }
+            }
+            if (max_m >= 2) {
+                max_m = min(max_m, 1000 / int(deg));
+                for (uint k = 0u; k < deg; ++k) {
+                    tb[k] = ldexp(tb[k], ivec2(-int(k + 1u) * max_m));
+                }
+                for (uint c = 0u; c < 4u; ++c) {
+                    tw[c] = ldexp(tw[c], ivec2(-max_m));
+                }
+                s_exp += max_m;
+                scale_s.exponent += int64_t(max_m);
+                if (scale_s.exponent > 900L) {
+                    break;
+                }
+            }
+        }
+
+        if (rebased && interior_enabled) {
+            double s_val_v = (scale_s.exponent >= -1021L && scale_s.exponent <= 1021L) ? ldexp(scale_s.mantissa, int(scale_s.exponent)) : 0.0;
+            double sum_norm = 0.0;
+            double sp_k = 1.0;
+            for (uint k = 0u; k < deg; ++k) {
+                sum_norm += length(tb[k]) * sp_k;
+                sp_k *= s_val_v;
+            }
+            Dex tile_rad = dex_mul(scale_s, sum_norm);
+            dex_normalize(tile_rad);
+            bool tile_interior = false;
+            bool mid_hit = false;
+            uint filled = min(pdz_count, 8u);
+            for (uint j = 0u; j < filled; ++j) {
+                Dex d_mid = max_dex(dex_complex_sub(pdz[j], dz_mid));
+                Dex dist = dex_add(dex_add(d_mid, pdz_rad[j]), tile_rad);
+                if (dex_lt(dist, render_meta.interior_radius)) {
+                    double dummy_norm = 0.0;
+                    if (validate_tile_sa(deg, eps, bailout_safe, bailout2, z_new, z_new2, s_val_v, tb, tw, u_c, dummy_norm)) {
+                        tile_interior = true;
+                    }
+                    break;
+                }
+                if (dex_lt(d_mid, render_meta.interior_radius)) {
+                    mid_hit = true;
+                }
+            }
+            if (tile_interior) {
+                tile_sa.entries[tile_id].skip_iter = UINT64_MAX;
+                return;
+            }
+            pdz[pdz_count & 7u] = dz_mid;
+            pdz_rad[pdz_count & 7u] = tile_rad;
+            pdz_count = pdz_count < 8u ? (pdz_count + 1u) : (8u | ((pdz_count + 1u) & 7u));
+            if (mid_hit) {
+                ++mid_int_hits;
+                if (mid_int_hits >= 2u) {
+                    double dummy_norm = 0.0;
+                    if (validate_tile_sa(deg, eps, bailout_safe, bailout2, z_new, z_new2, s_val_v, tb, tw, u_c, dummy_norm)) {
+                        cp_skip = uint64_t(step);
+                        cp_ref = ref_iter_mid;
+                        cp_dz_mid = dz_mid;
+                        cp_scale_s = scale_s;
+                        for (uint k = 0u; k < deg; ++k) {
+                            cp_tb[k] = tb[k];
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        if ((step & (VAL_STRIDE - 1u)) == 0u || step == max_steps) {
+            double s_val_v = (scale_s.exponent >= -1021L && scale_s.exponent <= 1021L) ? ldexp(scale_s.mantissa, int(scale_s.exponent)) : 0.0;
+            double dummy_norm = 0.0;
+            if (!validate_tile_sa(deg, eps, bailout_safe, bailout2, z_new, z_new2, s_val_v, tb, tw, u_c, dummy_norm)) {
+                break;
+            }
+
+            cp_skip = uint64_t(step);
+            cp_ref = ref_iter_mid;
+            cp_dz_mid = dz_mid;
+            cp_scale_s = scale_s;
+            for (uint k = 0u; k < deg; ++k) {
+                cp_tb[k] = tb[k];
+            }
+        }
+    }
+
+    if (cp_skip >= 16ul || u128_ge(u128_from_u64(cp_skip), render_meta.max_iteration)) {
+        tile_sa.entries[tile_id].skip_iter = cp_skip;
+        tile_sa.entries[tile_id].skip_ref_iter = cp_ref;
+        tile_sa.entries[tile_id].dz_mid = cp_dz_mid;
+        tile_sa.entries[tile_id].scale_s = cp_scale_s;
+        for (uint k = 0u; k < deg; ++k) {
+            tile_sa.entries[tile_id].tb[k] = DoubleComplex(cp_tb[k].x, cp_tb[k].y);
+        }
+    }
+}

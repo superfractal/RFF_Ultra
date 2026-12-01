@@ -1,0 +1,456 @@
+//
+// Created by Merutilm on 8/29/26.
+// Modified by Gemini 4 Neon on 2026-11-24, 2026-11-27, 2026-11-28
+//
+
+#pragma once
+#include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include "../../settings/ShdFractal3DSettings.hpp"
+#include "SharedDescriptorTemplate.hpp"
+#include "vulkan-helper/engine/wrapped/DescriptorTemplateManager.hpp"
+#include "vulkan-helper/util/BufferImageContextUtils.hpp"
+#include "vulkan-helper/util/DescriptorUpdater.hpp"
+
+namespace merutilm::rff2::SharedDescriptorManager {
+#ifdef USE_EXPERIMENTAL_3D
+
+    struct DescManagerCamera3D : vkh::DescriptorTemplateManager {
+
+        using DescriptorTemplateManager::DescriptorTemplateManager;
+
+        void set(const ShdFractal3DSettings &fractal3DSettings) const {
+            using namespace SharedDescriptorTemplate;
+            auto &cameraUBO = desc.get<vkh::Uniform>(0, DescCamera3D::BINDING_UBO_CAMERA);
+            auto &cameraUBOHost = cameraUBO.getHostObject();
+
+            const float altitudeRad = glm::radians(fractal3DSettings.altitude);
+            const float rotationRad = glm::radians(fractal3DSettings.rotation);
+            const float distance = fractal3DSettings.distance;
+            const glm::vec3 cameraPos = {distance * std::cos(altitudeRad) * std::sin(rotationRad),
+                                         distance * std::cos(altitudeRad) * -std::cos(rotationRad),
+                                         distance * std::sin(altitudeRad)};
+            const glm::mat4 view = glm::lookAt(cameraPos, glm::vec3(0.0f), glm::vec3(0, 0, 1));
+
+            const auto &[w, h] = wc.getSwapchain().getSwapchainExtent();
+            const float fov = 90.f;
+            glm::mat4 proj =
+                    glm::infinitePerspective(glm::radians(fov), static_cast<float>(w) / static_cast<float>(h), 0.01f);
+            proj[1][1] *= -1;
+
+            cameraUBOHost.set<glm::mat4>(DescCamera3D::TARGET_CAMERA_MODEL, glm::mat4{1.0f});
+            cameraUBOHost.set<glm::mat4>(DescCamera3D::TARGET_CAMERA_VIEW, view);
+            cameraUBOHost.set<glm::mat4>(DescCamera3D::TARGET_CAMERA_PROJ, proj);
+
+            for (uint32_t i = 0; i < wc.core.getPhysicalDeviceLoader().getMaxFramesInFlight(); ++i) {
+                cameraUBO.updateMF(i);
+            }
+        }
+    };
+#endif
+
+    struct DescManagerTime : vkh::DescriptorTemplateManager {
+        using DescriptorTemplateManager::DescriptorTemplateManager;
+
+        void setTimeManually(const double time, const uint32_t frameIndex) const {
+            using namespace SharedDescriptorTemplate;
+            auto &timeBinding = desc.get<vkh::Uniform>(0, DescTime::BINDING_UBO_TIME);
+
+            timeBinding.getHostObject().set(DescTime::TARGET_TIME_CURRENT, time);
+            timeBinding.updateMF(frameIndex);
+        }
+
+        void setToCurrentTime(const uint32_t frameIndex) const { setTimeManually(wc.getWindow()->getTime(), frameIndex); }
+    };
+    struct DescManagerIteration : vkh::DescriptorTemplateManager {
+
+        using DescriptorTemplateManager::DescriptorTemplateManager;
+        void cmdRefreshIterations(const vkh::CommandBuffer &commandBuffer, const vkh::BufferContext &src) const {
+            vkh::BufferImageContextUtils::cmdCopyBuffer(commandBuffer, src, getResultIterationBuffer());
+        }
+
+
+        [[nodiscard]] const vkh::BufferContext &getResultIterationBuffer() const {
+            using namespace SharedDescriptorTemplate;
+            auto &iterSSBO = desc.get<vkh::ShaderStorage>(0, DescIteration::BINDING_SSBO_ITERATION_MATRIX);
+            return iterSSBO.getBufferContext();
+        }
+
+        void zeroIterationBuffer(vkh::CommandPool &commandPool) const {
+            using namespace SharedDescriptorTemplate;
+            auto &iterSSBO = desc.get<vkh::ShaderStorage>(0, DescIteration::BINDING_SSBO_ITERATION_MATRIX);
+            auto &iterSSBOHost = iterSSBO.getHostObject();
+
+            iterSSBOHost.reset(DescIteration::TARGET_SSBO_ITERATION_BUFFER);
+            iterSSBO.reloadBuffer();
+            iterSSBO.localize(commandPool);
+
+            vkh::DescriptorUpdateQueue queue = vkh::DescriptorUpdater::createQueue();
+            for (uint32_t i = 0; i < wc.core.getPhysicalDeviceLoader().getMaxFramesInFlight(); ++i) {
+                desc.queue(queue, i, {}, {DescIteration::BINDING_SSBO_ITERATION_MATRIX});
+            }
+            vkh::DescriptorUpdater::write(wc.core.getLogicalDevice().getLogicalDeviceHandle(), queue);
+        }
+
+        void resetIterationBuffer(vkh::CommandPool &commandPool, const uint32_t width, const uint32_t height) const {
+            using namespace SharedDescriptorTemplate;
+            auto &iterUBO = desc.get<vkh::Uniform>(0, DescIteration::BINDING_UBO_ITERATION_INFO);
+            auto &iterUBOHost = iterUBO.getHostObject();
+            auto &iterSSBO = desc.get<vkh::ShaderStorage>(0, DescIteration::BINDING_SSBO_ITERATION_MATRIX);
+            auto &iterSSBOHost = iterSSBO.getHostObject();
+
+            iterUBOHost.set<glm::uvec2>(DescIteration::TARGET_UBO_ITERATION_EXTENT, {width, height});
+            iterUBO.update(DescIteration::TARGET_UBO_ITERATION_EXTENT);
+
+            if (iterSSBOHost.getElementCount(DescIteration::TARGET_SSBO_ITERATION_BUFFER) == width * height) return;
+            iterSSBOHost.resizeArray<itt::IterDD>(DescIteration::TARGET_SSBO_ITERATION_BUFFER, width * height);
+            iterSSBO.reloadBuffer();
+            iterSSBO.localize(commandPool);
+
+            vkh::DescriptorUpdateQueue queue = vkh::DescriptorUpdater::createQueue();
+            for (uint32_t i = 0; i < wc.core.getPhysicalDeviceLoader().getMaxFramesInFlight(); ++i) {
+                desc.queue(queue, i, {}, {DescIteration::BINDING_SSBO_ITERATION_MATRIX});
+            }
+            vkh::DescriptorUpdater::write(wc.core.getLogicalDevice().getLogicalDeviceHandle(), queue);
+        }
+
+        void applyMaxIteration() const {
+            using namespace SharedDescriptorTemplate;
+            const auto &iterUBO = desc.get<vkh::Uniform>(0, DescIteration::BINDING_UBO_ITERATION_INFO);
+            iterUBO.update();
+        }
+
+
+        void setMaxIteration(const itt::IterDD &maxIteration) const {
+            using namespace SharedDescriptorTemplate;
+            auto &iterUBO = desc.get<vkh::Uniform>(0, DescIteration::BINDING_UBO_ITERATION_INFO);
+
+            iterUBO.getHostObject().set<itt::IterDD>(DescIteration::TARGET_UBO_ITERATION_MAX, maxIteration);
+        }
+
+        void setMaxIteration(const itt::ptb maxIteration) const { setMaxIteration(itt::IterDD::fromU128(maxIteration)); }
+    };
+    struct DescManagerPalette : vkh::DescriptorTemplateManager {
+        using DescriptorTemplateManager::DescriptorTemplateManager;
+
+        void set(const ShdPaletteSettings &palette) const {
+            using namespace SharedDescriptorTemplate;
+            auto &paletteSSBO = desc.get<vkh::ShaderStorage>(0, DescPalette::BINDING_SSBO_PALETTE);
+            auto &paletteSSBOHost = paletteSSBO.getHostObject();
+
+            const auto paletteLength = static_cast<uint32_t>(palette.colors.size());
+
+            paletteSSBOHost.set<uint32_t>(DescPalette::TARGET_PALETTE_SIZE, paletteLength);
+            paletteSSBOHost.set<float>(DescPalette::TARGET_PALETTE_INTERVAL, palette.iterationInterval);
+            paletteSSBOHost.set<double>(DescPalette::TARGET_PALETTE_OFFSET, palette.offsetRatio);
+            paletteSSBOHost.set<uint32_t>(DescPalette::TARGET_PALETTE_SMOOTHING,
+                                          static_cast<uint32_t>(palette.iterationColoring));
+            paletteSSBOHost.set<uint32_t>(DescPalette::TARGET_PALETTE_SINGLE_SMOOTHING,
+                                          static_cast<uint32_t>(palette.singleIterationColoring));
+            paletteSSBOHost.set<float>(DescPalette::TARGET_PALETTE_ANIMATION_SPEED, palette.animationSpeed);
+            paletteSSBOHost.set<glm::vec4>(DescPalette::TARGET_PALETTE_INTERIOR, palette.interiorColor);
+            paletteSSBOHost.resizeArray<glm::vec4>(DescPalette::TARGET_PALETTE_COLORS, paletteLength);
+            paletteSSBOHost.set<glm::vec4>(DescPalette::TARGET_PALETTE_COLORS, palette.colors);
+            paletteSSBO.reloadBuffer();
+            paletteSSBO.update();
+            paletteSSBO.localize(wc.getCommandPool());
+
+            vkh::DescriptorUpdateQueue queue = vkh::DescriptorUpdater::createQueue();
+            for (uint32_t i = 0; i < wc.core.getPhysicalDeviceLoader().getMaxFramesInFlight(); ++i) {
+                desc.queue(queue, i, {}, {DescPalette::BINDING_SSBO_PALETTE});
+            }
+            vkh::DescriptorUpdater::write(wc.core.getLogicalDevice().getLogicalDeviceHandle(), queue);
+        }
+    };
+    struct DescManagerStripe : vkh::DescriptorTemplateManager {
+        using DescriptorTemplateManager::DescriptorTemplateManager;
+
+        void set(const ShdStripeSettings &stripe) const {
+            using namespace SharedDescriptorTemplate;
+            auto &stripeUBO = desc.get<vkh::Uniform>(0, DescStripe::BINDING_UBO_STRIPE);
+            auto &stripeUBOHost = stripeUBO.getHostObject();
+            stripeUBOHost.set(DescStripe::TARGET_STRIPE_TYPE, static_cast<uint32_t>(stripe.stripeType));
+            stripeUBOHost.set(DescStripe::TARGET_STRIPE_FIRST_INTERVAL, stripe.firstInterval);
+            stripeUBOHost.set(DescStripe::TARGET_STRIPE_SECOND_INTERVAL, stripe.secondInterval);
+            stripeUBOHost.set(DescStripe::TARGET_STRIPE_OPACITY, stripe.opacity);
+            stripeUBOHost.set(DescStripe::TARGET_STRIPE_OFFSET, stripe.offset);
+            stripeUBOHost.set(DescStripe::TARGET_STRIPE_ANIMATION_SPEED, stripe.animationSpeed);
+            stripeUBOHost.set(DescStripe::TARGET_STRIPE_ITERATION_COLORING, stripe.iterationColoring);
+            stripeUBO.update();
+        }
+    };
+    struct DescManagerFractalSurface : vkh::DescriptorTemplateManager {
+        using DescriptorTemplateManager::DescriptorTemplateManager;
+
+        void set(const ShdSurfaceSettings &surface, const float mouseAdditionalZoom, const glm::vec2 mouseZoomOffset, const uint32_t frameIndex) const {
+            using namespace SharedDescriptorTemplate;
+            auto &surfaceUBO = desc.get<vkh::Uniform>(0, DescFractalSurface::BINDING_UBO_SURFACE);
+            auto &surfaceUBOHost = surfaceUBO.getHostObject();
+            surfaceUBOHost.set<float>(DescFractalSurface::TARGET_SURFACE_DEPTH, surface.depth * mouseAdditionalZoom);
+            surfaceUBOHost.set<float>(DescFractalSurface::TARGET_SURFACE_SHADOW_BRIGHTNESS, surface.shadowBrightness);
+            surfaceUBOHost.set<float>(DescFractalSurface::TARGET_SURFACE_SHADOW_OPACITY, surface.shadowOpacity);
+            surfaceUBOHost.set<float>(DescFractalSurface::TARGET_SURFACE_LIGHT_ZENITH, surface.lightZenith);
+            surfaceUBOHost.set<float>(DescFractalSurface::TARGET_SURFACE_LIGHT_AZIMUTH, surface.lightAzimuth);
+            surfaceUBOHost.set<float>(DescFractalSurface::TARGET_SURFACE_LIGHT_SHARPNESS, surface.lightSharpness);
+            surfaceUBOHost.set<float>(DescFractalSurface::TARGET_SURFACE_LIGHT_STRENGTH, surface.lightStrength);
+            surfaceUBOHost.set<float>(DescFractalSurface::TARGET_SURFACE_DISTORTION_STRENGTH, surface.distortionStrength * mouseAdditionalZoom);
+            surfaceUBOHost.set<float>(DescFractalSurface::TARGET_SURFACE_REFLECTION_RATIO, surface.reflectionRatio);
+            surfaceUBOHost.set<float>(DescFractalSurface::TARGET_SURFACE_REFRACTION_RATIO, surface.refractionRatio);
+            surfaceUBOHost.set<float>(DescFractalSurface::TARGET_SURFACE_WAVE_FREQUENCY, surface.waveFrequency / mouseAdditionalZoom);
+            surfaceUBOHost.set<glm::vec2>(DescFractalSurface::TARGET_SURFACE_WAVE_OFFSET, surface.waveOffset * mouseAdditionalZoom + mouseZoomOffset);
+            surfaceUBOHost.set<float>(DescFractalSurface::TARGET_SURFACE_WAVE_SPEED, surface.waveSpeed);
+            surfaceUBOHost.set<float>(DescFractalSurface::TARGET_SURFACE_WAVE_STRENGTH, surface.waveStrength);
+            surfaceUBO.updateMF(frameIndex);
+        }
+    };
+    struct DescManagerColor : vkh::DescriptorTemplateManager {
+        using DescriptorTemplateManager::DescriptorTemplateManager;
+        void set(const ShdColorSettings &color) const {
+            using namespace SharedDescriptorTemplate;
+            auto &colorUBO = desc.get<vkh::Uniform>(0, DescColor::BINDING_UBO_COLOR);
+            auto &colorUBOHost = colorUBO.getHostObject();
+            colorUBOHost.set<float>(DescColor::TARGET_COLOR_GAMMA, color.gamma);
+            colorUBOHost.set<float>(DescColor::TARGET_COLOR_EXPOSURE, color.exposure);
+            colorUBOHost.set<float>(DescColor::TARGET_COLOR_HUE, color.hue);
+            colorUBOHost.set<float>(DescColor::TARGET_COLOR_SATURATION, color.saturation);
+            colorUBOHost.set<float>(DescColor::TARGET_COLOR_BRIGHTNESS, color.brightness);
+            colorUBOHost.set<float>(DescColor::TARGET_COLOR_CONTRAST, color.contrast);
+            colorUBO.update();
+        }
+    };
+    struct DescManagerFog : vkh::DescriptorTemplateManager {
+        using DescriptorTemplateManager::DescriptorTemplateManager;
+
+        void set(const ShdFogSettings &fog) const {
+            using namespace SharedDescriptorTemplate;
+            auto &fogUBO = desc.get<vkh::Uniform>(0, DescFog::BINDING_UBO_FOG);
+            auto &fogUBOHost = fogUBO.getHostObject();
+            fogUBOHost.set<float>(DescFog::TARGET_FOG_RADIUS, fog.radius);
+            fogUBOHost.set<float>(DescFog::TARGET_FOG_OPACITY, fog.opacity);
+            fogUBO.update();
+        }
+    };
+    struct DescManagerBloom : vkh::DescriptorTemplateManager {
+        using DescriptorTemplateManager::DescriptorTemplateManager;
+
+        void set(const ShdBloomSettings &bloom) const {
+            using namespace SharedDescriptorTemplate;
+            auto &bloomUBO = desc.get<vkh::Uniform>(0, DescBloom::BINDING_UBO_BLOOM);
+            auto &bloomUBOHost = bloomUBO.getHostObject();
+
+            if (bloomUBO.isLocalized()) {
+                bloomUBO.expose(wc.getCommandPool());
+            }
+
+            bloomUBOHost.set<float>(DescBloom::TARGET_BLOOM_THRESHOLD, bloom.threshold);
+            bloomUBOHost.set<float>(DescBloom::TARGET_BLOOM_RADIUS, bloom.radius);
+            bloomUBOHost.set<float>(DescBloom::TARGET_BLOOM_SOFTNESS, bloom.softness);
+            bloomUBOHost.set<float>(DescBloom::TARGET_BLOOM_INTENSITY, bloom.intensity);
+            bloomUBO.update();
+            bloomUBO.localize(wc.getCommandPool());
+            vkh::DescriptorUpdateQueue queue = vkh::DescriptorUpdater::createQueue();
+            for (uint32_t i = 0; i < wc.core.getPhysicalDeviceLoader().getMaxFramesInFlight(); ++i) {
+                desc.queue(queue, i, {}, {DescBloom::BINDING_UBO_BLOOM});
+            }
+            vkh::DescriptorUpdater::write(wc.core.getLogicalDevice().getLogicalDeviceHandle(), queue);
+        }
+    };
+    struct DescManagerNoiseReduction : vkh::DescriptorTemplateManager {
+        using DescriptorTemplateManager::DescriptorTemplateManager;
+
+        void set(const ShdNoiseReductionSettings &noiseReduction) const {
+            using namespace SharedDescriptorTemplate;
+            auto &noiseUBO = desc.get<vkh::Uniform>(0, DescNoiseReduction::BINDING_UBO_NOISE_REDUCTION);
+            auto &interUBOHost = noiseUBO.getHostObject();
+            interUBOHost.set<bool>(DescNoiseReduction::TARGET_NOISE_REDUCTION_USE, noiseReduction.use);
+            interUBOHost.set<uint32_t>(DescNoiseReduction::TARGET_NOISE_REDUCTION_SIMILAR_COUNT_THRESHOLD,
+                                       noiseReduction.similarCountThreshold);
+            interUBOHost.set<float>(DescNoiseReduction::TARGET_NOISE_REDUCTION_DIFFERENCE_THRESHOLD,
+                                    noiseReduction.differenceThreshold);
+            noiseUBO.update();
+        }
+    };
+    struct DescManagerVideo : vkh::DescriptorTemplateManager {
+        using DescriptorTemplateManager::DescriptorTemplateManager;
+
+        void setCurrentFrame(const double currentFrame, const uint32_t frameIndex) const {
+            using namespace SharedDescriptorTemplate;
+            auto &vidUBO = desc.get<vkh::Uniform>(0, DescVideo::BINDING_UBO_VIDEO);
+            auto &vidUBOHost = vidUBO.getHostObject();
+            vidUBOHost.set<double>(DescVideo::TARGET_VIDEO_CURRENT_FRAME, currentFrame);
+            vidUBO.updateMF(frameIndex);
+        }
+
+
+        void setDefaultZoomIncrement(const double defaultZoomIncrement) const {
+            using namespace SharedDescriptorTemplate;
+            auto &vidUBO = desc.get<vkh::Uniform>(0, DescVideo::BINDING_UBO_VIDEO);
+            auto &vidUBOHost = vidUBO.getHostObject();
+            vidUBOHost.set<double>(DescVideo::TARGET_VIDEO_DEFAULT_ZOOM_INCREMENT, defaultZoomIncrement);
+            for (uint32_t i = 0; i < wc.core.getPhysicalDeviceLoader().getMaxFramesInFlight(); ++i) {
+                vidUBO.updateMF(i);
+            }
+        }
+    };
+#ifdef USE_EXPERIMENTAL_3D
+
+    struct DescManagerFractal3D : vkh::DescriptorTemplateManager {
+
+        using DescriptorTemplateManager::DescriptorTemplateManager;
+        void set(const ShdFractal3DSettings &fractal3DSettings) const {
+            using namespace SharedDescriptorTemplate;
+            auto &f3dUBO = desc.get<vkh::Uniform>(0, DescFractal3D::BINDING_UBO_F3D);
+            auto &f3dUBOHost = f3dUBO.getHostObject();
+
+            const float rotationRad = glm::radians(fractal3DSettings.rotation);
+
+            f3dUBOHost.set<float>(DescFractal3D::TARGET_F3D_BASE_ITERATION, fractal3DSettings.baseIteration);
+            f3dUBOHost.set<float>(DescFractal3D::TARGET_F3D_DEPTH_DIVISOR, fractal3DSettings.depthDivisor);
+            f3dUBOHost.set<float>(DescFractal3D::TARGET_F3D_ROTATION, rotationRad);
+
+            f3dUBO.update();
+        }
+    };
+#endif
+
+    struct DescManagerBatchResult : vkh::DescriptorTemplateManager {
+        using DescriptorTemplateManager::DescriptorTemplateManager;
+
+        static constexpr VkDeviceSize ACTIVE_CTRL_SIZE = 80;
+        static constexpr VkDeviceSize INDIRECT_DISPATCH_SIZE = 32;
+        vkh::BufferContext activeCtrlCtx{};
+        vkh::BufferContext activeQueueACtx{};
+        vkh::BufferContext activeQueueBCtx{};
+        vkh::BufferContext indirectDispatchCtx{};
+        uint32_t activeQueuePixels = 0;
+
+        ~DescManagerBatchResult() { releaseActiveBuffers(); }
+
+        void releaseActiveBuffers() {
+            if (activeCtrlCtx.buffer != VK_NULL_HANDLE) {
+                vkh::BufferContext::destroyContext(wc.core, activeCtrlCtx);
+                activeCtrlCtx = {};
+            }
+            if (activeQueueACtx.buffer != VK_NULL_HANDLE) {
+                vkh::BufferContext::destroyContext(wc.core, activeQueueACtx);
+                activeQueueACtx = {};
+            }
+            if (activeQueueBCtx.buffer != VK_NULL_HANDLE) {
+                vkh::BufferContext::destroyContext(wc.core, activeQueueBCtx);
+                activeQueueBCtx = {};
+            }
+            if (indirectDispatchCtx.buffer != VK_NULL_HANDLE) {
+                vkh::BufferContext::destroyContext(wc.core, indirectDispatchCtx);
+                indirectDispatchCtx = {};
+            }
+            activeQueuePixels = 0;
+        }
+
+        void resizeBatchResultBuffer(vkh::CommandPool &commandPool, const uint32_t width, const uint32_t height) {
+            using namespace SharedDescriptorTemplate;
+            const uint32_t pixels = width * height;
+            auto &batchResultSSBO = desc.get<vkh::ShaderStorage>(0, DescBatchResult::BINDING_BATCH_RESULT_SSBO);
+            auto &batchResultSSBOHost = batchResultSSBO.getHostObject();
+
+            bool updated = false;
+            if (batchResultSSBOHost.getElementCount(DescBatchResult::TARGET_BATCH_RESULT_COMPLETED) != pixels) {
+                batchResultSSBOHost.resizeArray<uint32_t>(DescBatchResult::TARGET_BATCH_RESULT_COMPLETED, pixels);
+                batchResultSSBO.reloadBuffer();
+                batchResultSSBO.localize(commandPool);
+                updated = true;
+            }
+
+            if (activeCtrlCtx.buffer == VK_NULL_HANDLE) {
+                activeCtrlCtx = vkh::BufferContext::createContext(
+                        wc.core, {.size = ACTIVE_CTRL_SIZE,
+                                  .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                           VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                  .properties = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT});
+                desc.get<vkh::ExternShaderStorage>(0, DescBatchResult::BINDING_BATCH_ACTIVE_CTRL_SSBO).context =
+                        activeCtrlCtx;
+                updated = true;
+            }
+
+            if (indirectDispatchCtx.buffer == VK_NULL_HANDLE) {
+                indirectDispatchCtx = vkh::BufferContext::createContext(
+                        wc.core, {.size = INDIRECT_DISPATCH_SIZE,
+                                  .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                                           VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                  .properties = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT});
+                desc.get<vkh::ExternShaderStorage>(0, DescBatchResult::BINDING_BATCH_INDIRECT_SSBO).context =
+                        indirectDispatchCtx;
+                updated = true;
+            }
+
+            if (activeQueuePixels != pixels || activeQueueACtx.buffer == VK_NULL_HANDLE) {
+                if (activeQueueACtx.buffer != VK_NULL_HANDLE) {
+                    vkh::BufferContext::destroyContext(wc.core, activeQueueACtx);
+                    activeQueueACtx = {};
+                }
+                if (activeQueueBCtx.buffer != VK_NULL_HANDLE) {
+                    vkh::BufferContext::destroyContext(wc.core, activeQueueBCtx);
+                    activeQueueBCtx = {};
+                }
+                const VkDeviceSize queueBytes = static_cast<VkDeviceSize>(std::max(pixels, 1u)) * sizeof(uint32_t);
+                activeQueueACtx = vkh::BufferContext::createContext(
+                        wc.core, {.size = queueBytes,
+                                  .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                  .properties = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT});
+                activeQueueBCtx = vkh::BufferContext::createContext(
+                        wc.core, {.size = queueBytes,
+                                  .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                  .properties = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT});
+                desc.get<vkh::ExternShaderStorage>(0, DescBatchResult::BINDING_BATCH_ACTIVE_A_SSBO).context =
+                        activeQueueACtx;
+                desc.get<vkh::ExternShaderStorage>(0, DescBatchResult::BINDING_BATCH_ACTIVE_B_SSBO).context =
+                        activeQueueBCtx;
+                activeQueuePixels = pixels;
+                updated = true;
+            }
+
+            if (!updated) {
+                return;
+            }
+            vkh::DescriptorUpdateQueue queue = vkh::DescriptorUpdater::createQueue();
+            for (uint32_t i = 0; i < wc.core.getPhysicalDeviceLoader().getMaxFramesInFlight(); ++i) {
+                desc.queue(queue, i, {},
+                           {DescBatchResult::BINDING_BATCH_RESULT_SSBO,
+                            DescBatchResult::BINDING_BATCH_ACTIVE_CTRL_SSBO,
+                            DescBatchResult::BINDING_BATCH_ACTIVE_A_SSBO,
+                            DescBatchResult::BINDING_BATCH_ACTIVE_B_SSBO,
+                            DescBatchResult::BINDING_BATCH_INDIRECT_SSBO});
+            }
+            vkh::DescriptorUpdater::write(wc.core.getLogicalDevice().getLogicalDeviceHandle(), queue);
+        }
+
+        [[nodiscard]] const vkh::BufferContext &getBatchResultBuffer() const {
+            using namespace SharedDescriptorTemplate;
+            return desc.get<vkh::ShaderStorage>(0, DescBatchResult::BINDING_BATCH_RESULT_SSBO).getBufferContext();
+        }
+
+        [[nodiscard]] const vkh::BufferContext &getActiveCtrlBuffer() const { return activeCtrlCtx; }
+
+        [[nodiscard]] const vkh::BufferContext &getActiveQueueABuffer() const { return activeQueueACtx; }
+
+        [[nodiscard]] const vkh::BufferContext &getActiveQueueBBuffer() const { return activeQueueBCtx; }
+
+        [[nodiscard]] const vkh::BufferContext &getIndirectDispatchBuffer() const { return indirectDispatchCtx; }
+    };
+    struct DescManagerSmoothZoom : vkh::DescriptorTemplateManager {
+        using DescriptorTemplateManager::DescriptorTemplateManager;
+
+        void reset() const { set(glm::vec2(0.0f, 0.0f), 0.0f); }
+
+        void set(const glm::vec2 &positionDelta, const double logZoomDelta) const {
+
+            using namespace SharedDescriptorTemplate;
+            auto &smoothZoomUBO = desc.get<vkh::Uniform>(0, DescSmoothZoom::BINDING_SMOOTH_ZOOM_UBO);
+            vkh::HostDataObject &smoothZoomUBOHost = smoothZoomUBO.getHostObject();
+            smoothZoomUBOHost.set(DescSmoothZoom::TARGET_SMOOTH_ZOOM_POSITION_DELTA, positionDelta);
+            smoothZoomUBOHost.set(DescSmoothZoom::TARGET_SMOOTH_ZOOM_LOG_ZOOM_DELTA, logZoomDelta);
+            smoothZoomUBO.update();
+        }
+    };
+
+
+} // namespace merutilm::rff2::SharedDescriptorManager

@@ -1,0 +1,1377 @@
+//
+// Created by Merutilm on 2025-08-08.
+// Modified by Opus 5.5 on 2026-11-22, 2026-11-23
+// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-26, 2026-11-27, 2026-11-28, 2026-11-30
+//
+
+#include "RFF2.hpp"
+
+#include <ranges>
+
+#include "../io/RFFLocationBinary.hpp"
+#include "../io/RFFReferenceBinary.hpp"
+#include "../io/RFFShaderBinary.hpp"
+#include "../io/RFFSettingsText.hpp"
+#include "../mb/MB2Locator.hpp"
+#include "../mb/MB2RenderSetup.hpp"
+#include "../parallel/ParallelArrayDispatcher.h"
+#include "../preset/DefaultSettings.hpp"
+#include "../preset/calc/approx/ClcApproxPresets.hpp"
+#include "../preset/calc/compress/ClcCompressPresets.hpp"
+#include "../preset/calc/sync/ClcSyncPresets.hpp"
+#include "../preset/render/compute/RndComputePresets.hpp"
+#include "../preset/render/display/RndDisplayPresets.hpp"
+#include "../preset/shader/bloom/ShdBloomPresets.hpp"
+#include "../preset/shader/color/ShdColorPresets.hpp"
+#include "../preset/shader/fog/ShdFogPresets.hpp"
+#include "../preset/shader/palette/ShdPalettePresets.hpp"
+#include "../preset/shader/stripe/ShdStripePresets.hpp"
+#include "../preset/shader/surface/ShdSurfacePresets.hpp"
+#include "../util/ImGuiUtils.hpp"
+#include "../util/Utilities.h"
+#include "../vulkan/GPCDownsampleForBlur.hpp"
+#include "../vulkan/SharedImageContextIndices.hpp"
+#include "../vulkan/desc/SharedDescriptorTemplate.hpp"
+#include "FnExplore.hpp"
+#include "FnFile.hpp"
+#include "FnFractal.hpp"
+#include "FnPreset.hpp"
+#include "FnRender.hpp"
+#include "FnShader.hpp"
+#include "FnVideo.hpp"
+#include "IOUtilities.h"
+#include "imgui.h"
+#include "nfd.hpp"
+#include "opencv2/opencv.hpp"
+#include "vulkan-helper/engine/executor/ScopedNewCommandBufferExecutor.hpp"
+#include "vulkan-helper/engine/window/PlatformWindow.hpp"
+#include "vulkan-helper/util/BarrierUtils.hpp"
+#include "vulkan-helper/util/BufferImageContextUtils.hpp"
+
+
+namespace merutilm::rff2 {
+
+
+    void RFF2::onStart() {
+        initialize();
+        applyShaderSettings(settings);
+        refreshResizeParams(rootWindowContext->getSwapchain().getSwapchainExtent());
+        checkBackupLoad();
+        requests.requestRecompute();
+    }
+
+    void RFF2::initialize() {
+        cursorManager = std::make_unique<CursorManager>(rootWindowContext->getWindow()->getWindow());
+        multithreadedManager = std::make_unique<MultithreadedRenderManager>(*rootWindowContext);
+        computeShaderManager = std::make_unique<ComputeShaderRenderManager>(*rootWindowContext);
+        approxTableCache = std::make_unique<ApproxTableBuffer>(engine->getCore());
+        NFD::Init();
+        initImGui();
+    }
+
+    void RFF2::onResize(const VkExtent2D newExtent) {
+        recreateContexts(newExtent);
+        if (newExtent.width > 0 || newExtent.height > 0) {
+            engine->getCore().getLogicalDevice().waitDeviceIdle();
+            state.cancel();
+            refreshResizeParams(newExtent);
+            requests.requestRecompute();
+            backgroundThreads.notifyAll();
+        }
+    }
+
+
+    void RFF2::onQuit() {
+        state.cancel();
+        renderer = nullptr;
+        NFD::Quit();
+    }
+
+
+    void RFF2::resolveRequests() {
+
+        if (requests.defaultSettingsRequested) {
+            applyDefaultSettings();
+            requests.defaultSettingsRequested.exchange(false);
+            backgroundThreads.notifyAll();
+        }
+
+        if (requests.shaderRequested) {
+            applyShaderSettings(settings);
+            requests.shaderRequested.exchange(false);
+            backgroundThreads.notifyAll();
+        }
+
+        {
+            std::scoped_lock lock2(requests.resizeMutex);
+            if (requests.resizeRequested.exchange(false)) {
+                onResize(requests.resizeRequestedExtent);
+                backgroundThreads.notifyAll();
+            }
+        }
+        {
+            std::scoped_lock lock2(requests.createImageMutex);
+            if (requests.createImageRequested.exchange(false)) {
+                applyCreateImage();
+                backgroundThreads.notifyAll();
+            }
+        }
+        bool doRecompute;
+        RecomputeMode recomputeMode;
+        {
+            std::scoped_lock lock2(requests.recomputeMutex);
+            auto expected = ComputeState::REQUESTED;
+            doRecompute = requests.recomputeRequestedState.compare_exchange_weak(expected, ComputeState::RUNNING);
+            recomputeMode = requests.recomputeMode;
+        }
+        if (doRecompute) {
+            recomputeThreaded(recomputeMode);
+            // it is threaded, do not notify
+        }
+    }
+    RFFResult RFF2::createAppropriateRenderData(const bool computeShader, const bool computeShaderFp64,
+                                                const double logZoomTest, const double startTime,
+                                                const FractalSettings &frt, const dex dcMax, const int64_t exp10,
+                                                const size_t refInitialCapacity) {
+        return MB2RenderSetup::createAppropriateRenderData(state, computeShader, logZoomTest, frt, *approxTableCache,
+                                                           dcMax, exp10, refInitialCapacity, getFnRefCalc(startTime),
+                                                           getFnSeriesApprox(startTime), getFnCreatingTable(startTime),
+                                                           renderData, computeShaderFp64);
+    }
+
+
+    void RFF2::updateMouseInteraction() {
+        double mdx;
+        double mdy;
+        glfwGetCursorPos(rootWindowContext->getWindow()->getWindow(), &mdx, &mdy);
+        const auto mx = static_cast<int>(mdx);
+        const auto my = static_cast<int>(mdy);
+        const uint16_t x = getMouseXOnIterationBuffer(mx);
+        const uint16_t y = getMouseYOnIterationBuffer(my);
+        if (renderer->visibleIterationBufferData == nullptr || x >= getIterationBufferWidth() ||
+            y >= getIterationBufferHeight()) {
+            return;
+        }
+        const auto it = renderer->visibleIterationBufferData
+                                ->getData()[renderer->visibleIterationBufferData->getIndex(x, y)]
+                                .toUInt128();
+        setStatusMessage(Constants::Status::ITERATION_STATUS,
+                         std::format("Iterations : {}", Utilities::formatCompact(it)));
+    }
+
+    void RFF2::update() {
+        rootWindowContext->getWindow()->initializerSettings.framerate =
+                std::max(settings.render.display.fps, Constants::Render::MIN_UI_FPS);
+        updateMouseInteraction();
+        resolveRequests();
+        renderer->beginFrame(rootWindowContext->getWindow()->getTime());
+        invokeUpdaters();
+        renderer->render();
+    }
+
+
+    Settings RFF2::genDefaultSettings() { return DefaultSettings::generate(); }
+
+    complex<dex> RFF2::offsetConversion(const double logZoom, const float clarityMultiplier, const int px,
+                                        const int py) const {
+        return MB2RenderSetup::offsetConversion(getIterationBufferWidth(), getIterationBufferHeight(), logZoom,
+                                                clarityMultiplier, px, py);
+    }
+
+    std::array<int, 2> RFF2::iterationBufferConversion(const double logZoom, const float clarityMultiplier,
+                                                       const complex<dex> &offset) const {
+        const auto [re, im] = static_cast<complex<double>>(offset * dex(clarityMultiplier) * getDivisor(logZoom));
+
+        const auto px = static_cast<int>((re < 0 ? std::round(re) : std::ceil(re)) + getIterationBufferWidth() / 2.0);
+        const auto py = static_cast<int>((im < 0 ? std::round(im) : std::ceil(im)) + getIterationBufferHeight() / 2.0);
+        return {px, py};
+    }
+
+    void RFF2::moveCursor(const int px, const int py) const {
+        const auto mx = static_cast<int>(static_cast<float>(px) / settings.render.display.clarityMultiplier);
+        const auto my = static_cast<int>(static_cast<float>(py) / settings.render.display.clarityMultiplier);
+        glfwSetCursorPos(rootWindowContext->getWindow()->getWindow(), mx,
+                         rootWindowContext->getSwapchain().getSwapchainExtent().height - my);
+    }
+
+    dex RFF2::getDivisor(const double logZoom) { return MB2RenderSetup::getDivisor(logZoom); }
+
+
+    uint16_t RFF2::calcIterationBufferWidth(const Settings &s) const {
+        return MB2RenderSetup::iterationBufferLength(rootWindowContext->getSwapchain().getSwapchainExtent().width,
+                                                     s.render.display.clarityMultiplier);
+    }
+
+    uint16_t RFF2::calcIterationBufferHeight(const Settings &s) const {
+        return MB2RenderSetup::iterationBufferLength(rootWindowContext->getSwapchain().getSwapchainExtent().height,
+                                                     s.render.display.clarityMultiplier);
+    }
+
+    uint16_t RFF2::getIterationBufferWidth() const { return renderer->visibleIterationBufferData->getWidth(); }
+
+    uint16_t RFF2::getIterationBufferHeight() const { return renderer->visibleIterationBufferData->getHeight(); }
+
+
+    void RFF2::addListeners() {
+        auto &eventSystem = rootWindowContext->getWindow()->eventSystem;
+
+        eventSystem.applicationLifecycle.onUpdate.add([this] { update(); });
+
+        eventSystem.resize.onResize.add([this](const int w, const int h) {
+            const auto extent = VkExtent2D{.width = static_cast<uint32_t>(w), .height = static_cast<uint32_t>(h)};
+            requests.requestResize(extent);
+        });
+
+        eventSystem.applicationLifecycle.onStart.add([this] { onStart(); });
+
+        eventSystem.applicationLifecycle.onQuit.add([this] {
+            rootWindowContext->core.getLogicalDevice().waitDeviceIdle();
+            onQuit();
+        });
+
+
+        eventSystem.mouse.onMouseEnter.add(
+                [this] { glfwSetCursor(cursorManager->window, cursorManager->crosshairCursor); });
+        eventSystem.mouse.onMouseExit.add([this] { glfwSetCursor(cursorManager->window, nullptr); });
+        eventSystem.mouse.onMouseDown.add([this](const int mb, const int mx, const int my) {
+            if (mb == GLFW_MOUSE_BUTTON_RIGHT && settings.explore.periodPredictor.rightClickPredict &&
+                !ImGui::GetIO().WantCaptureMouse) {
+                const int16_t ix = getMouseXOnIterationBuffer(mx);
+                const int16_t iy = getMouseYOnIterationBuffer(my);
+                predictPeriodAtPixelAsync(ix, iy);
+            }
+        });
+
+        eventSystem.mouseDrag.onMouseDrag.add(
+                [this](const int mb, const int mx, const int my, const int mdx, const int mdy) {
+                    const int16_t x = getMouseXOnIterationBuffer(mx);
+                    const int16_t y = getMouseYOnIterationBuffer(my);
+                    const auto dx = static_cast<int16_t>(getMouseXOnIterationBuffer(mx - mdx) - x);
+                    const auto dy = static_cast<int16_t>(getMouseYOnIterationBuffer(my - mdy) - y);
+                    const auto dxr = -static_cast<float>(dx) / static_cast<float>(getIterationBufferWidth());
+                    const auto dyr = static_cast<float>(dy) / static_cast<float>(getIterationBufferHeight());
+                    const auto dz = pow(10.0f, -zoomAnimationInfo.targetLogZoomOffsetAim);
+
+                    updateFractalFrame = false;
+                    zoomAnimationInfo.startDrag(glm::vec2{dxr * dz, dyr * dz});
+
+                    if (mb == GLFW_MOUSE_BUTTON_LEFT) {
+                        const float m = settings.render.display.clarityMultiplier;
+                        const double logZoom = settings.fractal.general.logZoom;
+                        const int64_t exp10 = Perturbator::getExp10WithSettings(settings.fractal.reference, logZoom);
+
+                        fixed_point_complex &center = settings.fractal.reference.center;
+                        center.set_exp10(exp10);
+                        const fixed_point_complex add(dex(static_cast<double>(dx) / m) / getDivisor(logZoom),
+                                                      dex(static_cast<double>(dy) / m) / getDivisor(logZoom), exp10);
+                        fixed_point_complex::add(center, center, add);
+                    }
+                });
+        eventSystem.mouseDrag.onMouseDragEnd.add([this](const int mb, const int, const int) {
+            if (mb == GLFW_MOUSE_BUTTON_LEFT) {
+                updateFractalFrame = false;
+                zoomAnimationInfo.endDrag();
+                requests.requestRecompute();
+            }
+        });
+        eventSystem.mouseWheel.onMouseScroll.add([this](const int value) {
+            settings.fractal.general.logZoom = std::max(Constants::Fractal::ZOOM_MIN, settings.fractal.general.logZoom);
+            double mdx;
+            double mdy;
+            glfwGetCursorPos(rootWindowContext->getWindow()->getWindow(), &mdx, &mdy);
+            const auto mx = static_cast<int>(mdx);
+            const auto my = static_cast<int>(mdy);
+            const int16_t mix = getMouseXOnIterationBuffer(mx);
+            const int16_t miy = getMouseYOnIterationBuffer(my);
+            zoom(mix, miy, value > 0 ? Constants::Fractal::ZOOM_INTERVAL : -Constants::Fractal::ZOOM_INTERVAL);
+        });
+    }
+
+
+    void RFF2::zoom(const int16_t px, const int16_t py, const double logIncrement) {
+
+        settings.fractal.general.logZoom = std::max(Constants::Fractal::ZOOM_MIN, settings.fractal.general.logZoom);
+        const int16_t mix = px;
+        const int16_t miy = py;
+        const auto mxr = static_cast<float>(mix) / static_cast<float>(getIterationBufferWidth()) - 0.5f;
+        const auto myr = static_cast<float>(miy) / static_cast<float>(getIterationBufferHeight()) - 0.5f;
+        const auto dz = pow(10.0f, -zoomAnimationInfo.targetLogZoomOffsetAim);
+
+        const auto [re, im] =
+                offsetConversion(settings.fractal.general.logZoom, settings.render.display.clarityMultiplier, mix, miy);
+        double &logZoom = settings.fractal.general.logZoom;
+        fixed_point_complex &center = settings.fractal.reference.center;
+        const int64_t exp10 = Perturbator::getExp10WithSettings(settings.fractal.reference, logZoom);
+        center.set_exp10(exp10);
+
+        const double mz = pow(10.0, -logIncrement);
+        logZoom += logIncrement;
+        const fixed_point_complex add(re * dex(1 - mz), im * dex(1 - mz), exp10);
+        fixed_point_complex::add(center, center, add);
+
+        zoomAnimationInfo.changeZoomAim(logIncrement, glm::vec2{mxr * dz * (mz - 1), myr * dz * (1 - mz)});
+        requests.requestRecompute();
+    }
+
+
+    void RFF2::applyDefaultSettings() {
+        rootWindowContext->core.getLogicalDevice().waitDeviceIdle();
+        settings = genDefaultSettings();
+    }
+
+
+    void RFF2::applyCreateImage() {
+        if (settings.render.display.fps < Constants::Render::MIN_UI_FPS) {
+            renderer->updateStagingBuffer |= renderer->visibleIterationBufferData->fill();
+            renderer->descriptorStorage->iteration->applyMaxIteration();
+            const uint32_t frames = rootWindowContext->core.getPhysicalDeviceLoader().getMaxFramesInFlight();
+            for (uint32_t i = 0; i < frames; ++i) {
+                renderer->forceFractalRender = true;
+                renderer->beginFrame(rootWindowContext->getWindow()->getTime());
+                renderer->render();
+            }
+        }
+        const uint32_t frameIndex = renderer->getFrameIndex();
+        rootWindowContext->getSyncObject().getFence(frameIndex).wait();
+
+        if (requests.createImageRequestedFilename.empty()) {
+            const auto path = IOUtilities::ioFileDialog(Constants::File::DESC_IMAGE, IOUtilities::SAVE_FILE,
+                                                        Constants::File::EXT_IMAGE);
+
+            if (path == nullptr)
+                return;
+
+            requests.createImageRequestedFilename = path->string();
+        }
+        const auto &imgCtx = rootWindowContext->getSharedImageContext().getImageContextMF(
+                SharedImageContextIndices::MF_MAIN_RENDER_IMAGE_SECONDARY)[frameIndex];
+
+        vkh::BufferContext bufCtx = vkh::BufferContext::createContext(
+                rootWindowContext->core,
+                {
+                        .size = imgCtx.capacity,
+                        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                        .properties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                });
+        vkh::BufferContext::mapMemory(rootWindowContext->core, bufCtx);
+        // NEW COMMAND BUFFER
+        {
+            const auto executor =
+                    vkh::ScopedNewCommandBufferExecutor(rootWindowContext->core, rootWindowContext->getCommandPool());
+            vkh::BarrierUtils::cmdImageMemoryBarrier(
+                    executor.getCommandBuffer().getCommandBufferHandle(), imgCtx.image, VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, 1, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            vkh::BufferImageContextUtils::cmdCopyImageToBuffer(executor.getCommandBuffer(), imgCtx, bufCtx);
+        }
+        vkh::BufferContext::unmapMemory(rootWindowContext->core, bufCtx);
+
+        auto img = cv::Mat(static_cast<int>(imgCtx.extent.height), static_cast<int>(imgCtx.extent.width), CV_16UC4,
+                           bufCtx.mappedMemory);
+        cv::cvtColor(img, img, cv::COLOR_RGBA2BGRA);
+        cv::imwrite(requests.createImageRequestedFilename, img);
+        vkh::BufferContext::destroyContext(rootWindowContext->core, bufCtx);
+        if (frameIndex < renderer->fractalFrameInitialized.size()) {
+            renderer->fractalFrameInitialized[frameIndex] = 0;
+        }
+    }
+
+    void RFF2::invokeUpdaters() {
+        static double time = rootWindowContext->getWindow()->getTime();
+        const double t = rootWindowContext->getWindow()->getTime();
+        const double dt = t - time;
+        time = t;
+
+        if (renderer->willRenderFractalFrame() && updateFractalFrame && !zoomAnimationInfo.animationReserved &&
+            !zoomAnimationInfo.dragging) {
+            renderer->updateStagingBuffer |= renderer->visibleIterationBufferData->fill();
+
+            if (recomputeFirstRefresh) {
+                recomputeFirstRefresh = false;
+                loadSnapshot();
+            }
+
+            renderer->descriptorStorage->iteration->applyMaxIteration();
+            zoomAnimationInfo.reset();
+        }
+
+        zoomAnimationInfo.update(dt);
+
+        renderer->descriptorStorage->smoothZoom->set(zoomAnimationInfo.targetMouseDragOffset +
+                                                             zoomAnimationInfo.targetMouseZoomOffset,
+                                                     zoomAnimationInfo.targetLogZoomOffset);
+    }
+
+    void RFF2::applyShaderSettings(const Settings &s) const {
+        using namespace SharedDescriptorTemplate;
+        vkh::Core &core = rootWindowContext->core;
+        core.getLogicalDevice().waitDeviceIdle();
+
+        renderer->descriptorStorage->palette->set(s.shader.palette);
+        renderer->descriptorStorage->stripe->set(s.shader.stripe);
+        renderer->descriptorStorage->color->set(s.shader.color);
+        renderer->descriptorStorage->fog->set(s.shader.fog);
+        renderer->descriptorStorage->bloom->set(s.shader.bloom);
+        renderer->descriptorStorage->noiseReduction->set(s.shader.noiseReduction);
+#ifdef USE_EXPERIMENTAL_3D
+        renderer->descriptorStorage->camera3d->set(s.shader.fractal3D);
+        renderer->descriptorStorage->fractal3d->set(s.shader.fractal3D);
+#endif
+    }
+
+    void RFF2::refreshResizeParams(const VkExtent2D swapchainExtent) const {
+        const uint16_t iw = calcIterationBufferWidth(settings);
+        const uint16_t ih = calcIterationBufferHeight(settings);
+        const auto &[dWidth, dHeight] =
+                RendererUtils::getBlurredImageExtent(swapchainExtent, settings.render.display.clarityMultiplier);
+        const auto &[sWidth, sHeight] = rootWindowContext->getSwapchain().getSwapchainExtent();
+
+        // shared
+        renderer->descriptorStorage->batchResult->resizeBatchResultBuffer(rootWindowContext->getCommandPool(), iw, ih);
+        renderer->descriptorStorage->iteration->resetIterationBuffer(rootWindowContext->getCommandPool(), iw, ih);
+        renderer->descriptorStorage->iterationSnapshot->resetIterationBuffer(rootWindowContext->getCommandPool(), iw,
+                                                                             ih);
+
+        // unique
+        renderer->rccDownsample->downsample->setRescaledResolution(GPCDownsampleForBlur::DESC_INDEX_RESAMPLE_IMAGE_FOG,
+                                                                   {dWidth, dHeight});
+        renderer->rccDownsample->downsample->setRescaledResolution(
+                GPCDownsampleForBlur::DESC_INDEX_RESAMPLE_IMAGE_BLOOM, {dWidth, dHeight});
+        renderer->rccPresentPrepare->resample->setRescaledResolution({sWidth, sHeight});
+
+
+#ifdef USE_EXPERIMENTAL_3D
+        renderer->rg1->fractal3d->resetPiplineVI(iw, ih);
+#endif
+        renderer->computeIterateFloat->setExtent({.width = iw, .height = ih});
+        renderer->computeIterateFex->setExtent({.width = iw, .height = ih});
+        renderer->computeIterateDouble->setExtent({.width = iw, .height = ih});
+        renderer->computeIterateDex->setExtent({.width = iw, .height = ih});
+
+        renderer->visibleIterationBufferData = std::make_unique<GraphicsMatrixBuffer<itt::IterDD>>(
+                rootWindowContext->core, iw, ih, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                        VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        renderer->updateStagingBuffer = true;
+    }
+
+    void RFF2::registerRenderers() {
+        renderer = registerRenderer<RFF2Renderer>(*engine, *rootWindowContext, settings, zoomAnimationInfo,
+                                                  [this] { renderImGui(); });
+        createImGuiContext(renderer->imguiRenderContext);
+    }
+
+    void RFF2::initImGui() {
+
+        const ImGuiIO &io = ImGui::GetIO();
+        const std::filesystem::path path =
+                vkh::ExecutableUtils::getExecutableDirectory() / ".." / "res" / "IBMPlexSansKR-Medium.ttf";
+        io.Fonts->AddFontFromFileTTF(path.string().data(), 20.0f, nullptr, io.Fonts->GetGlyphRangesKorean());
+
+        ImGuiStyle &style = ImGui::GetStyle();
+
+        style.Colors[ImGuiCol_FrameBg] = ImVec4(0.13f, 0.14f, 0.16f, 1.0f);
+        style.Colors[ImGuiCol_FrameBgHovered] = ImVec4(0.21f, 0.23f, 0.26f, 1.0f);
+        style.Colors[ImGuiCol_FrameBgActive] = ImVec4(0.28f, 0.30f, 0.33f, 1.0f);
+
+        style.Colors[ImGuiCol_WindowBg] = ImVec4(0.06f, 0.07f, 0.09f, 1.0f);
+        style.Colors[ImGuiCol_TitleBg] = ImVec4(0.06f, 0.07f, 0.08f, 1.0f);
+        style.Colors[ImGuiCol_TitleBgActive] = ImVec4(0.12f, 0.14f, 0.18f, 1.0f);
+        style.Colors[ImGuiCol_Border] = ImVec4(0.21f, 0.23f, 0.26f, 1.0f);
+        style.Colors[ImGuiCol_Button] = ImVec4(0.21f, 0.23f, 0.26f, 1.0f);
+        style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.25f, 0.27f, 0.3f, 1.0f);
+        style.Colors[ImGuiCol_ButtonActive] = ImVec4(0.16f, 0.17f, 0.19f, 1.0f);
+        style.Colors[ImGuiCol_SliderGrab] = ImVec4(0.24f, 0.50f, 0.95f, 1.0f);
+        style.Colors[ImGuiCol_SliderGrabActive] = ImVec4(0.34f, 0.60f, 1.00f, 1.0f);
+        style.Colors[ImGuiCol_CheckMark] = ImVec4(0.24f, 0.50f, 0.95f, 1.0f);
+
+        style.Colors[ImGuiCol_Tab] = ImVec4(0.18f, 0.18f, 0.20f, 1.0f);
+        style.Colors[ImGuiCol_TabHovered] = ImVec4(0.24f, 0.50f, 0.95f, 1.0f);
+        style.Colors[ImGuiCol_TabSelected] = ImVec4(0.24f, 0.50f, 0.95f, 1.0f);
+        style.Colors[ImGuiCol_TabDimmed] = ImVec4(0.16f, 0.16f, 0.17f, 1.0f);
+        style.Colors[ImGuiCol_TabDimmedSelected] = ImVec4(0.20f, 0.20f, 0.22f, 1.0f);
+
+        style.WindowRounding = 8.0f;
+        style.ChildRounding = 4.0f;
+        style.FrameRounding = 6.0f;
+        style.GrabRounding = 6.0f;
+        style.PopupRounding = 8.0f;
+        style.TabRounding = 6.0f;
+        style.ScrollbarRounding = 8.0f;
+
+        style.FrameBorderSize = 0.0f;
+        style.WindowBorderSize = 0.0f;
+        style.ChildBorderSize = 0.0f;
+    }
+
+
+    void RFF2::renderImGui() {
+
+        renderControlImGui();
+        renderStatusImGui();
+    }
+
+
+    void RFF2::renderControlImGui() {
+        if (!showControl)
+            return;
+        ImGui::SetNextWindowSizeConstraints(ImVec2(300, 200), ImVec2(1920, 1080));
+        ImGui::Begin("Control", nullptr);
+        if (ImGui::BeginTabBar("Control")) {
+            if (ImGuiUtils::BeginTabItem("File")) {
+                FnFile::saveShader(*this);
+                FnFile::saveMap(*this);
+                FnFile::saveImage(*this);
+                FnFile::saveLocation(*this);
+                FnFile::saveReference(*this);
+                FnFile::saveSettings(*this);
+                FnFile::loadShader(*this);
+                FnFile::loadMap(*this);
+                FnFile::loadLocation(*this);
+                FnFile::loadReference(*this);
+                FnFile::autoSaveBackup(*this);
+                ImGuiUtils::EndTabItem();
+            }
+            if (ImGuiUtils::BeginTabItem("Fractal")) {
+                FnFractal::reference(*this);
+                FnFractal::iterations(*this);
+                FnFractal::sa(*this);
+                FnFractal::mpa(*this);
+                FnFractal::automaticIterations(*this);
+                FnFractal::absoluteIterationMode(*this);
+                ImGuiUtils::EndTabItem();
+            }
+            if (ImGuiUtils::BeginTabItem("Render")) {
+                FnRender::setResolutionProperties(*this);
+                FnRender::setRenderProperties(*this);
+                FnRender::setSIMD(*this);
+                FnRender::setComputeShader(*this);
+                ImGuiUtils::EndTabItem();
+            }
+            if (ImGuiUtils::BeginTabItem("Presets")) {
+                FnPreset::calculation(*this);
+                FnPreset::render(*this);
+                FnPreset::resolution(*this);
+                FnPreset::shader(*this);
+
+                ImGuiUtils::EndTabItem();
+            }
+            if (ImGuiUtils::BeginTabItem("Shader")) {
+                FnShader::palette(*this);
+                FnShader::stripe(*this);
+                FnShader::surface(*this);
+                FnShader::color(*this);
+                FnShader::fog(*this);
+                FnShader::bloom(*this);
+                FnShader::noiseReduction(*this);
+#ifdef USE_EXPERIMENTAL_3D
+                FnShader::fractal3D(*this);
+#endif
+                ImGuiUtils::EndTabItem();
+            }
+            if (ImGuiUtils::BeginTabItem("Video")) {
+                FnVideo::dataSettings(*this);
+                FnVideo::animationSettings(*this);
+                FnVideo::exportSettings(*this);
+                FnVideo::generateVidKeyframes(*this);
+                FnVideo::exportZoomingVideo(*this);
+                ImGuiUtils::EndTabItem();
+            }
+            if (ImGuiUtils::BeginTabItem("Explore")) {
+                FnExplore::recompute(*this);
+                FnExplore::regenerateApprox(*this);
+                FnExplore::reset(*this);
+                FnExplore::cancelRender(*this);
+                FnExplore::moveCursorToCenter(*this);
+                FnExplore::reuseReference(*this);
+                FnExplore::moveToCenter(*this);
+                FnExplore::goToOriginalReference(*this);
+                FnExplore::locateCenteredReference(*this);
+                FnExplore::locateMinibrot(*this);
+                FnExplore::periodPredictor(*this);
+                ImGuiUtils::EndTabItem();
+            }
+            ImGui::EndTabBar();
+        }
+
+        ImGui::End();
+    }
+
+    void RFF2::renderStatusImGui() {
+
+        const float height = ImGui::GetTextLineHeight() + ImGui::GetStyle().WindowPadding.y * 2;
+
+        ImGui::SetNextWindowPos(ImVec2(0, ImGui::GetIO().DisplaySize.y - height));
+        ImGui::SetNextWindowSize(ImVec2(ImGui::GetIO().DisplaySize.x, height));
+
+        ImGui::Begin("##StatusBar", nullptr,
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+
+        if (ImGui::IsWindowHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            showControl = !showControl;
+        }
+
+        ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(0, 0));
+        if (ImGui::BeginTable("StatusBarTable", static_cast<int>(statusInfos.size()), ImGuiTableFlags_BordersInner)) {
+            for (auto &statusInfo: statusInfos) {
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(statusInfo.status.c_str());
+
+                if (ImGui::IsItemHovered() && !statusInfo.tooltip.empty()) {
+                    ImGui::BeginTooltip();
+                    ImGui::TextUnformatted(statusInfo.tooltip.c_str());
+                    ImGui::EndTooltip();
+                }
+            }
+            ImGui::EndTable();
+        }
+
+        ImGui::PopStyleVar();
+        ImGui::End();
+    }
+
+    void RFF2::refreshSharedImgContexts(const VkExtent2D extent) {
+        using namespace SharedImageContextIndices;
+        auto &sharedImg = rootWindowContext->getSharedImageContext();
+        sharedImg.cleanupContexts();
+        auto iiiGetter = [](const VkExtent2D ex, const VkFormat format, const VkImageUsageFlags usage) {
+            return vkh::ImageInitInfo{
+                    .imageType = VK_IMAGE_TYPE_2D,
+                    .imageViewType = VK_IMAGE_VIEW_TYPE_2D,
+                    .imageFormat = format,
+                    .extent = {.width = ex.width, .height = ex.height, .depth = 1},
+                    .useMipmap = VK_FALSE,
+                    .arrayLayers = 1,
+                    .samples = VK_SAMPLE_COUNT_1_BIT,
+                    .imageTiling = VK_IMAGE_TILING_OPTIMAL,
+                    .usage = usage,
+                    .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                    .properties = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            };
+        };
+
+        const auto internalImageExtent =
+                RendererUtils::getInternalImageExtent(extent, settings.render.display.clarityMultiplier);
+        const auto blurredImageExtent =
+                RendererUtils::getBlurredImageExtent(extent, settings.render.display.clarityMultiplier);
+
+        sharedImg.appendMultiframeImageContext(MF_MAIN_RENDER_IMAGE_PRIMARY,
+                                               iiiGetter(internalImageExtent, VK_FORMAT_R16G16B16A16_UNORM,
+                                                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                                                 VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                                                                 VK_IMAGE_USAGE_SAMPLED_BIT));
+        sharedImg.appendMultiframeImageContext(
+                MF_MAIN_RENDER_IMAGE_SECONDARY,
+                iiiGetter(internalImageExtent, VK_FORMAT_R16G16B16A16_UNORM,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
+        sharedImg.appendMultiframeImageContext(
+                MF_MAIN_RENDER_IMAGE_DEPTH,
+                iiiGetter(internalImageExtent, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT));
+        sharedImg.appendMultiframeImageContext(MF_MAIN_RENDER_DOWNSAMPLED_IMAGE_PRIMARY,
+                                               iiiGetter(blurredImageExtent, VK_FORMAT_R8G8B8A8_UNORM,
+                                                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                                                 VK_IMAGE_USAGE_SAMPLED_BIT |
+                                                                 VK_IMAGE_USAGE_STORAGE_BIT));
+        sharedImg.appendMultiframeImageContext(MF_MAIN_RENDER_DOWNSAMPLED_IMAGE_SECONDARY,
+                                               iiiGetter(blurredImageExtent, VK_FORMAT_R8G8B8A8_UNORM,
+                                                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                                                 VK_IMAGE_USAGE_SAMPLED_BIT |
+                                                                 VK_IMAGE_USAGE_STORAGE_BIT));
+        if (renderer != nullptr) {
+            renderer->resetFractalFrameCache();
+        }
+    }
+
+    void RFF2::overwriteMatrixFromMap(const RFFDynamicMapBinary &map) const {
+        rootWindowContext->core.getLogicalDevice().waitDeviceIdle();
+        const uint32_t iw = getIterationBufferWidth();
+        const uint32_t ih = getIterationBufferHeight();
+        if (iw != map.width || ih != map.height) {
+            vkh::logger::log_err("Map size mismatch, {}x{} required but provided {}x{}", iw, ih, map.width, map.height);
+            return;
+        }
+
+        renderer->descriptorStorage->iteration->setMaxIteration(map.maxIteration);
+        renderer->descriptorStorage->iteration->applyMaxIteration();
+        renderer->visibleIterationBufferData->fill(map.iterations);
+        renderer->updateStagingBuffer = true;
+        renderer->forceFractalRender = true;
+    }
+
+    std::filesystem::path RFF2::getBackupPath(const char *ext) {
+        return vkh::ExecutableUtils::getExecutableDirectory() /
+               std::format("{}.{}", Constants::File::BACKUP_FILE_NAME, ext);
+    }
+
+
+    void RFF2::saveBackup() const {
+        auto path = getBackupPath(Constants::File::EXT_LOCATION);
+        saveCurrentLocation(path);
+        path = getBackupPath(Constants::File::EXT_SHADER);
+        saveCurrentShader(path);
+    }
+
+    void RFF2::saveCurrentLocation(const std::filesystem::path &path) const {
+        const auto frt = settings.fractal; // clone the settings
+        const auto &center = frt.reference.center;
+        RFFBinary::exportFile(RFFLocationBinary(frt.general.logZoom, center.real.to_string(), center.imag.to_string(),
+                                                frt.perturb.maxIteration),
+                              path);
+    }
+
+
+    void RFF2::saveCurrentShader(const std::filesystem::path &path) const {
+        auto shd = settings.shader; // clone the settings
+        RFFBinary::exportFile(RFFShaderBinary(std::move(shd)), path);
+    }
+
+    bool RFF2::saveCurrentSettings(const std::filesystem::path &path) const {
+        const auto [width, height] = rootWindowContext->getSwapchain().getSwapchainExtent();
+        return RFFSettingsText::exportFile(settings, width, height, path);
+    }
+
+    void RFF2::loadShader(const std::filesystem::path &path) {
+        const auto shaderBinary = RFFBinary::importFile<RFFShaderBinary>(path);
+        settings.shader = shaderBinary.shaderSettings;
+        requests.requestShader();
+    }
+
+
+    void RFF2::loadLocation(const std::filesystem::path &path) {
+        const auto locationBinary = RFFBinary::importFile<RFFLocationBinary>(path);
+
+        settings.fractal.reference.center = fixed_point_complex(
+                locationBinary.real, locationBinary.imag,
+                Perturbator::getExp10WithSettings(settings.fractal.reference, locationBinary.logZoom));
+        settings.fractal.general.logZoom = locationBinary.logZoom;
+        settings.fractal.perturb.maxIteration = locationBinary.maxIteration;
+        requests.requestRecompute();
+    }
+
+    bool RFF2::isComputing() const {
+        const ComputeState s = requests.recomputeRequestedState;
+        return s == ComputeState::REQUESTED || s == ComputeState::RUNNING;
+    }
+
+    void RFF2::saveCurrentReference(const std::filesystem::path &path) {
+        state.createThread([this, path] {
+            const MB2RenderDataBase *data = renderData.get();
+            if (!data || !data->getReference()) {
+                vkh::logger::log_err("Please wait until the reference calculation is complete.");
+                return;
+            }
+            setStatusMessage(Constants::Status::RENDER_STATUS, "Saving Reference...");
+            if (RFFReferenceBinary::exportFile(*data->getReference(), data->computeShaderUsed, path)) {
+                setStatusMessage(Constants::Status::RENDER_STATUS, "Reference Saved");
+            } else {
+                setStatusMessage(Constants::Status::RENDER_STATUS, "Failed to Save Reference");
+            }
+        });
+    }
+
+    void RFF2::loadReference(const std::filesystem::path &path) {
+        state.createThread([this, path] {
+            const double startTime = rootWindowContext->getWindow()->getTime();
+            setStatusMessage(Constants::Status::RENDER_STATUS, "Loading Reference...");
+
+            std::optional<RFFReferenceBinary> loaded = RFFReferenceBinary::importFile(path);
+            if (!loaded) {
+                setStatusMessage(Constants::Status::RENDER_STATUS, "Failed to Load Reference");
+                return;
+            }
+            // The GPU path needs a reference made with the compute-shader settings, so the mode must match.
+            if (loaded->computeShaderUsed != settings.render.computeShader.use) {
+                if (loaded->computeShaderUsed) {
+                    vkh::logger::log_err("This reference was made with Compute Shader. Please enable it.");
+                } else {
+                    vkh::logger::log_err("This reference was made without Compute Shader. Please disable it.");
+                }
+                setStatusMessage(Constants::Status::RENDER_STATUS, "Failed to Load Reference");
+                return;
+            }
+            if (loaded->computeShaderUsed) {
+                const bool refFp64 = loaded->numType == RFFReferenceBinary::NumType::DOUBLE ||
+                                     loaded->numType == RFFReferenceBinary::NumType::DEX;
+                if (refFp64 != settings.render.computeShader.useFp64) {
+                    if (refFp64) {
+                        vkh::logger::log_err("This reference was made with FP64 Compute Shader. Please enable FP64.");
+                    } else {
+                        vkh::logger::log_err("This reference was made with FP32 Compute Shader. Please disable FP64.");
+                    }
+                    setStatusMessage(Constants::Status::RENDER_STATUS, "Failed to Load Reference");
+                    return;
+                }
+            }
+            if (state.interruptRequested())
+                return;
+
+            const MB2ReferenceBase &ref = *loaded->reference;
+            FractalSettings frt = settings.fractal;
+            frt.general.bailout = ref.generalSettings.bailout;
+            frt.general.logZoom = ref.logZoom;
+            frt.reference.center = ref.center;
+            frt.reference.reuse = true;
+
+            renderData = nullptr;
+            RFFResult r = RFFResult::UNDEFINED;
+            const bool computeShaderUsed = loaded->computeShaderUsed;
+            auto &buffer = *approxTableCache;
+            auto &reference = loaded->reference;
+            if (!MB2RenderSetup::restoreRenderData(state, frt, computeShaderUsed, buffer, reference,
+                                                   getFnSeriesApprox(startTime), getFnCreatingTable(startTime),
+                                                   renderData, r)) {
+                vkh::logger::log_err("ERROR : Unknown reference type");
+                return;
+            }
+            if (r != RFFResult::SUCCESS) {
+                setStatusMessage(Constants::Status::RENDER_STATUS, "Reference Loading Cancelled");
+                return;
+            }
+
+            settings.fractal.general.bailout = frt.general.bailout;
+            settings.fractal.general.logZoom = frt.general.logZoom;
+            settings.fractal.reference.center = frt.reference.center;
+            settings.fractal.reference.reuse = true;
+            requests.requestRecompute();
+        });
+    }
+
+    int16_t RFF2::getMouseXOnIterationBuffer(const int mx) const {
+        const float multiplier = settings.render.display.clarityMultiplier;
+        return static_cast<int16_t>(static_cast<float>(mx) * multiplier);
+    }
+
+    int16_t RFF2::getMouseYOnIterationBuffer(const int my) const {
+        const float multiplier = settings.render.display.clarityMultiplier;
+        return static_cast<int16_t>(static_cast<float>(getIterationBufferHeight()) -
+                                    static_cast<float>(my) * multiplier);
+    }
+
+    void RFF2::checkBackupLoad() {
+        auto path = getBackupPath(Constants::File::EXT_LOCATION);
+        if (std::filesystem::exists(path) &&
+            vkh::logger::messagebox_yn("Info", "Last rendered data has been found. Do you want to load it?")) {
+            if (!std::filesystem::exists(path))
+                return; // user deleted file manually
+
+            loadLocation(path);
+
+            // also load shaders
+            path = getBackupPath(Constants::File::EXT_SHADER);
+            if (std::filesystem::exists(path))
+                loadShader(path);
+        }
+    }
+
+    void RFF2::recomputeThreaded(RecomputeMode recomputeMode) {
+
+        state.createThread([this, recomputeMode] {
+            Settings s = this->settings; // clone the settings
+            const auto start = rootWindowContext->getWindow()->getTime();
+            bool success = false;
+
+            try {
+                updateFractalFrame = false;
+                matchSettingsBeforeCreatingRenderData(s);
+                switch (recomputeMode) {
+                    using enum RecomputeMode;
+                    case ALL: {
+                        const RFFResult r = prepareRenderData(start, s);
+                        if (r == RFFResult::ERROR_NULL) {
+                            this->settings.fractal.reference.reuse = false;
+                            vkh::logger::log_err("Do not reuse Reference during reference calculation!");
+                            requests.requestRecompute();
+                            break;
+                        }
+
+                        success = r == RFFResult::SUCCESS;
+                        break;
+                    }
+                    case APPROX: {
+                        if (!renderData) {
+                            vkh::logger::log_err("Do not request \"recreate Approximation\" for incomplete reference!");
+                            break;
+                        }
+
+                        renderData->fractalSettings.sa = s.fractal.sa;
+                        renderData->fractalSettings.mpa = s.fractal.mpa;
+
+                        if (renderData->regenerateApprox(getFnSeriesApprox(start), getFnCreatingTable(start)) !=
+                            RFFResult::SUCCESS) {
+                            vkh::logger::log_err("Do not request \"recreate Approximation\" for incomplete reference!");
+                            success = false;
+                        } else {
+                            success = true;
+                        }
+                        break;
+                    }
+                    default:
+                        throw vkh::exception_invalid_args("Unknown recompute mode");
+                }
+                loadSettingsFromRenderData(s);
+
+                if (success) {
+                    beforeIterationFill(s);
+                    success = fillIteration(start, s);
+                }
+            } catch (allocation_cancelled &) {
+                vkh::logger::log("Memory allocation cancelled by user");
+            } catch (allocation_failed &) {
+                vkh::logger::log("Memory allocation failed");
+            }
+
+            afterComputeFinally(success);
+        });
+    }
+
+    void RFF2::moveCursorToCenter() const {
+        if (!renderData || !renderData->getReference())
+            return;
+
+        const fixed_point_complex off = MB2Locator::calcCenterOffset(*renderData->getReference());
+        auto offDex = static_cast<complex<dex>>(off);
+        if (renderData->getPerturbator()) {
+            offDex -= renderData->getPerturbator()->off;
+        }
+
+        const auto [width, height] = rootWindowContext->getSwapchain().getSwapchainExtent();
+
+        // multiplying 1.01 to attract reference center to client center
+        const std::array<int, 2> ib = iterationBufferConversion(
+                settings.fractal.general.logZoom, settings.render.display.clarityMultiplier, offDex * dex(1.01));
+
+        if (ib[0] >= 0 && ib[1] >= 0 && ib[0] < width && ib[1] < height) {
+            moveCursor(ib[0], ib[1]);
+        }
+    }
+
+    MB2PeriodPredictionResult RFF2::getPeriodPrediction() const {
+        std::scoped_lock lock(periodPredictionMutex);
+        return periodPrediction;
+    }
+
+    void RFF2::setPeriodPrediction(const MB2PeriodPredictionResult &res) {
+        std::scoped_lock lock(periodPredictionMutex);
+        periodPrediction = res;
+    }
+
+    void RFF2::clearPeriodPrediction() {
+        std::scoped_lock lock(periodPredictionMutex);
+        periodPrediction = {};
+    }
+
+    void RFF2::updatePeriodStatusMessage(const MB2ReferenceBase &reference, const MB2PeriodPredictionResult &pred) {
+        const size_t refLength = reference.length();
+        const size_t mpaLen = approxTableCache ? approxTableCache->mpaTable.sizeUsed : 0;
+        if (pred.status == MB2PeriodPredictionStatus::FOUND) {
+            if (settings.fractal.reference.reuse) {
+                setStatusMessage(Constants::Status::PERIOD_STATUS,
+                                 std::format("Period : {} (Ref: {})", Utilities::formatCompact(pred.period),
+                                             Utilities::formatCompact(reference.longestPeriod())));
+            } else {
+                setStatusMessage(Constants::Status::PERIOD_STATUS,
+                                 std::format("Period : {} (Pred: {})",
+                                             Utilities::formatCompact(reference.longestPeriod()),
+                                             Utilities::formatCompact(pred.period)));
+            }
+            const std::string zoomLine = pred.hasZoomEstimate
+                                                 ? std::format("\nPredicted Log Zoom : {:.2f}", pred.estimatedLogZoom)
+                                                 : std::string{};
+            setTooltipMessage(Constants::Status::PERIOD_STATUS,
+                              std::format("Period : {}\nReference Size : {}\nMP-Approx Size : {}\nPredicted Period : {}{}",
+                                          Utilities::formatThousands(reference.longestPeriod()),
+                                          Utilities::formatThousands(refLength), Utilities::formatThousands(mpaLen),
+                                          Utilities::formatThousands(pred.period), zoomLine));
+        } else if (settings.fractal.reference.reuse && pred.status == MB2PeriodPredictionStatus::TIMED_OUT) {
+            setStatusMessage(Constants::Status::PERIOD_STATUS,
+                             std::format("Period : >{} (Ref: {})", Utilities::formatCompact(pred.reachedPeriod),
+                                         Utilities::formatCompact(reference.longestPeriod())));
+            setTooltipMessage(Constants::Status::PERIOD_STATUS,
+                              std::format("Period : {}\nReference Size : {}\nMP-Approx Size : {}\nAuto-prediction time limit reached at {}\n"
+                                          "Use Predict Minibrot Period or Right-Click for full search.",
+                                          Utilities::formatThousands(reference.longestPeriod()),
+                                          Utilities::formatThousands(refLength), Utilities::formatThousands(mpaLen),
+                                          Utilities::formatThousands(pred.reachedPeriod)));
+        } else if (settings.fractal.reference.reuse &&
+                   pred.status == MB2PeriodPredictionStatus::MAX_PERIOD_REACHED) {
+            setStatusMessage(Constants::Status::PERIOD_STATUS,
+                             std::format("Period : >{} (Ref: {})", Utilities::formatCompact(pred.searchedMaxPeriod),
+                                         Utilities::formatCompact(reference.longestPeriod())));
+            setTooltipMessage(Constants::Status::PERIOD_STATUS,
+                              std::format("Period : {}\nReference Size : {}\nMP-Approx Size : {}\nMax search period reached ({})",
+                                          Utilities::formatThousands(reference.longestPeriod()),
+                                          Utilities::formatThousands(refLength), Utilities::formatThousands(mpaLen),
+                                          Utilities::formatThousands(pred.searchedMaxPeriod)));
+        } else if (settings.fractal.reference.reuse && pred.status == MB2PeriodPredictionStatus::ESCAPED) {
+            setStatusMessage(Constants::Status::PERIOD_STATUS,
+                             std::format("Period : Escaped (Ref: {})",
+                                         Utilities::formatCompact(reference.longestPeriod())));
+            setTooltipMessage(Constants::Status::PERIOD_STATUS,
+                              std::format("Period : {}\nReference Size : {}\nMP-Approx Size : {}\nSearch disk escaped (no minibrot in disk)",
+                                          Utilities::formatThousands(reference.longestPeriod()),
+                                          Utilities::formatThousands(refLength), Utilities::formatThousands(mpaLen)));
+        } else if (settings.fractal.reference.reuse && renderData && renderData->usedFpgFrontierPeriod) {
+            setStatusMessage(Constants::Status::PERIOD_STATUS,
+                             std::format("Period : {} (Ref: {})", Utilities::formatCompact(renderData->effectivePeriod),
+                                         Utilities::formatCompact(reference.longestPeriod())));
+            setTooltipMessage(Constants::Status::PERIOD_STATUS,
+                              std::format("Period : {}\nReference Period : {}\nReference Size : {}\nMP-Approx Size : {}",
+                                          Utilities::formatThousands(renderData->effectivePeriod),
+                                          Utilities::formatThousands(reference.longestPeriod()),
+                                          Utilities::formatThousands(refLength), Utilities::formatThousands(mpaLen)));
+        } else {
+            setStatusMessage(Constants::Status::PERIOD_STATUS,
+                             std::format("Period : {}", Utilities::formatCompact(reference.longestPeriod())));
+            setTooltipMessage(Constants::Status::PERIOD_STATUS,
+                              std::format("Period : {}\nReference Size : {}\nMP-Approx Size : {}",
+                                          Utilities::formatThousands(reference.longestPeriod()),
+                                          Utilities::formatThousands(refLength), Utilities::formatThousands(mpaLen)));
+        }
+    }
+
+    void RFF2::predictPeriodAsync(const complex<dex> &dcTarget, const dex &searchRadius) {
+        const ExpPeriodPredictorSettings predSettings = settings.explore.periodPredictor;
+        MB2PeriodPredictionResult running{};
+        running.status = MB2PeriodPredictionStatus::RUNNING;
+        setPeriodPrediction(running);
+
+        state.createThread([this, dcTarget, searchRadius, predSettings] {
+            const MB2RenderDataBase *data = renderData.get();
+            if (!data || !data->getReference()) {
+                MB2PeriodPredictionResult none{};
+                none.status = MB2PeriodPredictionStatus::NO_REFERENCE;
+                setPeriodPrediction(none);
+                return;
+            }
+            const double startTime = rootWindowContext->getWindow()->getTime();
+            double lastUiTime = startTime;
+            auto onProgress = [this, startTime, &lastUiTime](const itt::ptb p) {
+                const double now = rootWindowContext->getWindow()->getTime();
+                if (now - lastUiTime > Constants::Status::UI_REFRESH_INTERVAL) {
+                    lastUiTime = now;
+                    setStatusMessage(Constants::Status::RENDER_STATUS,
+                                     std::format("Predicting Period : {}", Utilities::formatCompact(p)));
+                    setStatusMessage(Constants::Status::TIME_STATUS,
+                                     std::format("Time : {}", Utilities::formatTime(now - startTime)));
+                }
+            };
+            setStatusMessage(Constants::Status::RENDER_STATUS, "Predicting Period...");
+            const MB2PeriodPredictionResult res =
+                    MB2PeriodPredictor::predict(state, *data, dcTarget, searchRadius, predSettings, onProgress);
+            setPeriodPrediction(res);
+            updatePeriodStatusMessage(*data->getReference(), res);
+            if (res.status == MB2PeriodPredictionStatus::FOUND) {
+                setStatusMessage(Constants::Status::RENDER_STATUS,
+                                 std::format("Predicted Period : {}", Utilities::formatCompact(res.period)));
+            } else if (res.status == MB2PeriodPredictionStatus::ESCAPED) {
+                setStatusMessage(Constants::Status::RENDER_STATUS, "Period Predictor : Escaped");
+            } else if (res.status == MB2PeriodPredictionStatus::MAX_PERIOD_REACHED) {
+                setStatusMessage(Constants::Status::RENDER_STATUS, "Period Predictor : Max Period Reached");
+            } else if (res.status == MB2PeriodPredictionStatus::CANCELLED) {
+                setStatusMessage(Constants::Status::RENDER_STATUS, "Period Predictor : Cancelled");
+            }
+        });
+    }
+
+    void RFF2::predictPeriodAtViewCenterAsync() {
+        const MB2RenderDataBase *data = renderData.get();
+        if (!data || !data->getReference() || !data->getPerturbator()) {
+            return;
+        }
+        const complex<dex> dcTarget = data->getPerturbator()->off;
+        const dex dcMax = calcDcMax(settings.fractal.general.logZoom, settings.render.display.clarityMultiplier);
+        const float scale = std::max(0.01f, settings.explore.periodPredictor.searchRadiusScale);
+        predictPeriodAsync(dcTarget, dcMax * dex(static_cast<double>(scale)));
+    }
+
+    void RFF2::predictPeriodAtPixelAsync(const int16_t px, const int16_t py) {
+        const MB2RenderDataBase *data = renderData.get();
+        if (!data || !data->getReference() || !data->getPerturbator()) {
+            return;
+        }
+        const complex<dex> pixelOff = offsetConversion(settings.fractal.general.logZoom,
+                                                       settings.render.display.clarityMultiplier, px, py);
+        const complex<dex> dcTarget = data->getPerturbator()->off + pixelOff;
+        const dex dcMax = calcDcMax(settings.fractal.general.logZoom, settings.render.display.clarityMultiplier);
+        const float scale = std::max(0.01f, settings.explore.periodPredictor.searchRadiusScale);
+        predictPeriodAsync(dcTarget, dcMax * dex(static_cast<double>(scale)));
+    }
+
+    void RFF2::applyPredictedMinibrot(const bool alsoZoom) {
+        const MB2RenderDataBase *data = renderData.get();
+        if (!data || !data->getReference()) {
+            return;
+        }
+        const MB2PeriodPredictionResult pred = getPeriodPrediction();
+        if (pred.status != MB2PeriodPredictionStatus::FOUND || !pred.hasCenterEstimate) {
+            return;
+        }
+        const double targetZoom =
+                (alsoZoom && pred.hasZoomEstimate) ? pred.estimatedLogZoom : settings.fractal.general.logZoom;
+        const int64_t exp10 = Perturbator::getExp10WithSettings(settings.fractal.reference,
+                                                                std::max(targetZoom, settings.fractal.general.logZoom));
+        fixed_point_complex center = data->getReference()->center.create_variant(exp10);
+        const fixed_point_complex offset(pred.predictedDc.re, pred.predictedDc.im, exp10);
+        fixed_point_complex::add(center, center, offset);
+        settings.fractal.reference.center = std::move(center);
+        if (alsoZoom && pred.hasZoomEstimate) {
+            settings.fractal.general.logZoom = pred.estimatedLogZoom;
+        }
+        requests.requestRecompute();
+    }
+
+    void RFF2::beforeIterationFill(const Settings &s) const {
+        if (settings.explore.autoMoveCursorToCenter) {
+            moveCursorToCenter();
+        }
+
+        renderer->descriptorStorage->iteration->setMaxIteration(s.fractal.perturb.maxIteration);
+
+        if (settings.file.autoSaveBackup)
+            saveBackup();
+    }
+
+    void RFF2::matchSettingsBeforeCreatingRenderData(Settings &s) {
+        MB2RenderSetup::matchSettingsBeforeCreatingRenderData(s);
+    }
+
+    void RFF2::loadSettingsFromRenderData(Settings &s) const { s.fractal = renderData->fractalSettings; }
+
+    RFFResult RFF2::prepareRenderData(const double startTime, const Settings &s) {
+
+        if (state.interruptRequested())
+            return RFFResult::TERMINATED;
+
+        const auto &frt = s.fractal;
+        const double logZoom = frt.general.logZoom;
+
+        setStatusMessage(Constants::Status::ZOOM_STATUS,
+                         std::format("Zoom : {:.06f}E{:d}", pow(10, fmod(logZoom, 1)), static_cast<int>(logZoom)));
+
+        const dex dcMax = calcDcMax(logZoom, settings.render.display.clarityMultiplier);
+
+        static size_t capacity = 0;
+        if (renderData && renderData->getReference()) {
+            capacity = renderData->getReference()->length();
+        }
+
+
+        if (state.interruptRequested())
+            return RFFResult::TERMINATED;
+
+
+        const int64_t exp10 = Perturbator::getExp10WithSettings(settings.fractal.reference, logZoom);
+        if (frt.reference.reuse) {
+            if (!renderData || !renderData->getReference()) {
+                return RFFResult::ERROR_NULL;
+            }
+            if (const RFFResult r = renderData->translate(frt.general.logZoom, dcMax, frt.perturb, frt.reference.center,
+                                                          getFnSeriesApprox(startTime));
+                r != RFFResult::SUCCESS) {
+                return r;
+            }
+            if (renderData->usedFpgFrontierPeriod) {
+                // Zoomed-out view centered on the reference already has its exact FPG period from fpgFrontier.
+                MB2PeriodPredictionResult fpgPred{};
+                fpgPred.status = MB2PeriodPredictionStatus::FOUND;
+                fpgPred.period = renderData->effectivePeriod;
+                fpgPred.referencePeriod = renderData->getReference()->longestPeriod();
+                setPeriodPrediction(fpgPred);
+            } else if (s.explore.periodPredictor.autoPredictOnReuseZoom && renderData->getPerturbator()) {
+                const float scale = std::max(0.01f, s.explore.periodPredictor.searchRadiusScale);
+                double lastUiTime = startTime;
+                auto onProgress = [this, startTime, &lastUiTime](const itt::ptb p) {
+                    const double now = rootWindowContext->getWindow()->getTime();
+                    if (now - lastUiTime > Constants::Status::UI_REFRESH_INTERVAL) {
+                        lastUiTime = now;
+                        setStatusMessage(Constants::Status::RENDER_STATUS,
+                                         std::format("Predicting Period : {}", Utilities::formatCompact(p)));
+                        setStatusMessage(Constants::Status::TIME_STATUS,
+                                         std::format("Time : {}", Utilities::formatTime(now - startTime)));
+                    }
+                };
+                const MB2PeriodPredictionResult pred = MB2PeriodPredictor::predict(
+                        state, *renderData, renderData->getPerturbator()->off, dcMax * dex(static_cast<double>(scale)),
+                        s.explore.periodPredictor, onProgress, s.explore.periodPredictor.autoPredictTimeLimitMs);
+                setPeriodPrediction(pred);
+                if (s.explore.periodPredictor.autoUpdateMaxIteration && frt.perturb.autoMaxIteration) {
+                    if (pred.status == MB2PeriodPredictionStatus::FOUND) {
+                        renderData->applyAutoMaxIterationForPeriod(pred.period);
+                    } else if (pred.status == MB2PeriodPredictionStatus::ESCAPED && pred.reachedPeriod > 0) {
+                        constexpr itt::ptb MAX_U128 = ~itt::ptb(0);
+                        const itt::ptb escTarget =
+                                (pred.reachedPeriod > MAX_U128 / 2) ? MAX_U128 : (pred.reachedPeriod * 2);
+                        auto &ptb = renderData->fractalSettings.perturb;
+                        ptb.maxIteration = std::max(ptb.maxIteration, escTarget);
+                    }
+                }
+            }
+        } else {
+            renderData = nullptr;
+            clearPeriodPrediction();
+
+            if (const RFFResult r = createAppropriateRenderData(s.render.computeShader.use, s.render.computeShader.useFp64,
+                                                                logZoom, startTime, frt, dcMax, exp10, capacity);
+                r != RFFResult::SUCCESS) {
+                return r;
+            }
+        }
+
+        // sync settings
+
+        const MB2ReferenceBase &reference = *renderData->getReference();
+        updatePeriodStatusMessage(reference, getPeriodPrediction());
+        if (state.interruptRequested())
+            return RFFResult::TERMINATED;
+
+        return RFFResult::SUCCESS;
+    }
+
+    void RFF2::loadSnapshot() const {
+
+        const auto &srcCtx = renderer->descriptorStorage->iterationSnapshot->getResultIterationBuffer();
+        const auto &dstCtx = renderer->visibleIterationBufferData->getContext();
+        multithreadedManager->fence->waitAndReset();
+        {
+            const auto executor =
+                    vkh::ScopedCommandBufferExecutor(*rootWindowContext, *multithreadedManager->commandBuffer,
+                                                     *multithreadedManager->fence, nullptr, nullptr);
+            vkh::BarrierUtils::cmdBufferMemoryBarrier(
+                    multithreadedManager->commandBuffer->getCommandBufferHandle(), VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_ACCESS_TRANSFER_READ_BIT, srcCtx.buffer, 0, srcCtx.bufferSize,
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            vkh::BarrierUtils::cmdBufferMemoryBarrier(
+                    multithreadedManager->commandBuffer->getCommandBufferHandle(),
+                    VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, dstCtx.buffer,
+                    0, dstCtx.bufferSize, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            vkh::BufferImageContextUtils::cmdCopyBuffer(*multithreadedManager->commandBuffer, srcCtx, dstCtx);
+            vkh::BarrierUtils::cmdBufferMemoryBarrier(
+                    multithreadedManager->commandBuffer->getCommandBufferHandle(), VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_ACCESS_SHADER_READ_BIT, dstCtx.buffer, 0, dstCtx.bufferSize, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        }
+
+        multithreadedManager->fence->wait();
+        renderer->visibleIterationBufferData->loadIfZero();
+    }
+
+    void RFF2::fillIterationMultithreaded(const double startTime, const Settings &s) {
+        std::atomic renderPixelsCount = 0;
+        const uint16_t w = getIterationBufferWidth();
+        const uint16_t h = getIterationBufferHeight();
+
+        static std::vector<itt::IterDD> actualIterationMatrix(0);
+        if (actualIterationMatrix.size() != w * h)
+            actualIterationMatrix.resize(w * h);
+
+
+        uint32_t len = static_cast<uint32_t>(w) * h;
+
+        auto func = [&s, this, &renderPixelsCount](SIMDChunk<itt::IterDD> &chunk) {
+            MB2RenderSetup::iterateChunkCPU(*renderData, chunk, getIterationBufferWidth(), getIterationBufferHeight(),
+                                            s.fractal.general.logZoom, s.render.display.clarityMultiplier,
+                                            settings.render.simd);
+
+            renderer->visibleIterationBufferData->setBatch(chunk);
+
+            renderPixelsCount += chunk.validLen;
+        };
+        const auto previewer =
+                ParallelArrayDispatcher<itt::IterDD>(state, actualIterationMatrix, w, h, s.fractal.general.threads,
+                                                     s.render.display.blockSize, std::move(func));
+
+
+        auto statusThread = std::jthread([&renderPixelsCount, len, this, startTime](const std::stop_token &stop) {
+            static double time = rootWindowContext->getWindow()->getTime();
+            while (!stop.stop_requested()) {
+                const double elapsed = rootWindowContext->getWindow()->getTime() - time;
+                if (elapsed > Constants::Status::UI_REFRESH_INTERVAL) {
+                    time = rootWindowContext->getWindow()->getTime();
+                    float ratio = static_cast<float>(renderPixelsCount.load()) / static_cast<float>(len) * 100;
+                    setStatusMessage(Constants::Status::TIME_STATUS,
+                                     std::format("Time : {}", Utilities::formatTime(time - startTime)));
+                    setStatusMessage(Constants::Status::RENDER_STATUS, std::format("Calculation : {:.3f}%", ratio));
+                }
+            }
+        });
+
+
+        renderer->visibleIterationBufferData->fillZero();
+        recomputeFirstRefresh = true;
+        updateFractalFrame = true;
+
+        previewer.dispatch();
+
+        statusThread.request_stop();
+        statusThread.join();
+
+        if (state.interruptRequested())
+            return;
+
+        const auto syncer = ParallelArrayDispatcher<itt::IterDD>(
+                state, actualIterationMatrix, w, h, s.fractal.general.threads, s.render.display.blockSize,
+                [this](const SIMDChunk<itt::IterDD> &chunk) {
+                    for (uint32_t i = 0; i < chunk.validLen; ++i) {
+                        renderer->visibleIterationBufferData->setBatch(chunk);
+                    }
+                });
+
+        syncer.dispatch();
+    }
+
+
+    bool RFF2::fillIteration(const double startTime, const Settings &s) {
+
+        if (state.interruptRequested())
+            return false;
+
+        const auto floatDat = dynamic_cast<FloatMB2RenderData *>(renderData.get());
+        const auto fexDat = dynamic_cast<FexMB2RenderData *>(renderData.get());
+        const auto doubleDat = dynamic_cast<DoubleMB2RenderData *>(renderData.get());
+        const auto dexDat = dynamic_cast<DexMB2RenderData *>(renderData.get());
+        if ((floatDat || fexDat || doubleDat || dexDat) && s.render.computeShader.use) {
+            renderer->rg0->iterationPalette->setPerturbationMainIterator(PerturbationMainIterator::GPU);
+            if (floatDat) {
+                fillIterationComputeShader<float>(startTime, s);
+            } else if (fexDat) {
+                fillIterationComputeShader<fex>(startTime, s);
+            } else if (doubleDat) {
+                fillIterationComputeShader<double>(startTime, s);
+            } else {
+                fillIterationComputeShader<dex>(startTime, s);
+            }
+        } else {
+            renderer->rg0->iterationPalette->setPerturbationMainIterator(PerturbationMainIterator::CPU);
+            renderer->computeIterateFex->clearMeta(*computeShaderManager->commandPool);
+            renderer->computeIterateFloat->clearMeta(*computeShaderManager->commandPool);
+            renderer->computeIterateDouble->clearMeta(*computeShaderManager->commandPool);
+            renderer->computeIterateDex->clearMeta(*computeShaderManager->commandPool);
+            fillIterationMultithreaded(startTime, s);
+        }
+
+        if (state.interruptRequested()) {
+            return false;
+        }
+
+        const auto [min, max] = std::ranges::minmax(renderer->visibleIterationBufferData->getData());
+        setTooltipMessage(Constants::Status::ITERATION_STATUS,
+                          std::format("Min : {}\nMax : {}", Utilities::formatThousands(min.toUInt128()),
+                                      Utilities::formatThousands(max.toUInt128())));
+
+        setStatusMessage(Constants::Status::RENDER_STATUS, "Done");
+        return true;
+    }
+
+    void RFF2::afterComputeFinally(const bool success) {
+        if (!success) {
+            // vkh::logger::log("Recompute cancelled.");
+        }
+        auto expected = ComputeState::RUNNING;
+        requests.recomputeRequestedState.compare_exchange_strong(expected, success ? ComputeState::IDLE
+                                                                                   : ComputeState::CANCELLED);
+        backgroundThreads.notifyAll();
+    }
+} // namespace merutilm::rff2

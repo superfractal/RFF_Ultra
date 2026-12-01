@@ -1,0 +1,351 @@
+#version 450
+// Created by Gemini 4 Neon on 2026-11-25.
+// Modified by Gemini 4 Neon on 2026-11-27, 2026-11-28
+#include <common.glsl>
+
+#define DESC_ITERATION 0
+#define DESC_ITERATION_BUFFER_ACCESS writeonly
+#define DESC_RENDER_META 1
+#define DESC_BATCH_RESULT 2
+#define DESC_BATCH_RESULT_ACTIVE_LIST
+
+#include <desc_iteration.glsl>
+#include <desc_render_meta.glsl>
+#include <desc_batch_result.glsl>
+
+#include <utils_perturbation.glsl>
+#include <utils_complex.glsl>
+#include <utils_fex.glsl>
+
+layout (local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+
+shared vec2 s_tb[12];
+shared vec2 s_two_zm;
+shared vec2 s_z_new;
+shared float s_z_new2;
+shared float s_s_val;
+shared float s_inv_2s;
+shared int s_m[12];
+shared float s_len[12];
+shared float s_err[4];
+shared float s_min_w[4];
+shared uint s_safe[4];
+shared uint s_stop;
+shared uint s_rebased;
+shared uint s_commit;
+shared uint s_interior;
+shared uint64_t s_cp_skip;
+
+// Cancellation-free convex component checks so Seahorse Valley tiles never merge cardioid and period-2 bulb.
+bool check_cardioid(vec2 c) {
+    float a = c.x - 0.25;
+    float b = c.x + 0.75;
+    float y2 = c.y * c.y;
+    float q = a * a + y2;
+    return q * (a * b + y2) < 0.25 * y2;
+}
+
+bool check_bulb2(vec2 c) {
+    return (c.x + 0.75) * (c.x + 1.25) + c.y * c.y < 0.0;
+}
+
+// 16-lane workgroup-parallel per-16x16-tile Series Approximation with strided 4-corner validation.
+void main() {
+    uint tile_id = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint tiles_x = tile_sa.header.tiles_x;
+    uint tiles_y = tile_sa.header.tiles_y;
+    if (tile_sa.header.enabled == 0u || tile_id >= tiles_x * tiles_y) {
+        return;
+    }
+
+    uint deg = clamp(tile_sa.header.degree, 4u, 12u);
+    uint max_steps = tile_sa.header.max_steps;
+    float eps = tile_sa.header.eps;
+    float bailout_safe = render_meta.bailout * 0.99;
+    float bailout2 = render_meta.bailout * render_meta.bailout;
+    bool interior_enabled = (render_meta.interior_detect_enabled & 1u) != 0u;
+
+    const float INV_SQRT2 = 0.70710678;
+    vec2 my_u = vec2(0.0);
+    if (lane == 12u) my_u = vec2(-INV_SQRT2, -INV_SQRT2);
+    else if (lane == 13u) my_u = vec2( INV_SQRT2, -INV_SQRT2);
+    else if (lane == 14u) my_u = vec2(-INV_SQRT2,  INV_SQRT2);
+    else if (lane == 15u) my_u = vec2( INV_SQRT2,  INV_SQRT2);
+
+    vec2 dc_mid = vec2(0.0);
+    vec2 dz_mid = vec2(0.0);
+    uint64_t ref_iter_mid = 0ul;
+    vec2 cur_orbit = vec2(0.0);
+    Fex scale_s = Fex(0, 0.0);
+    int s_exp = 0;
+    uint64_t cp_ref = 0ul;
+    vec2 cp_dz_mid = vec2(0.0);
+    Fex cp_scale_s = Fex(0, 0.0);
+    vec2 pdz[8];
+    float pdz_rad[8];
+    uint pdz_count = 0u;
+    uint mid_int_hits = 0u;
+
+    if (lane < 12u) {
+        s_tb[lane] = vec2(0.0);
+        s_m[lane] = 0;
+    }
+
+    if (lane == 0u) {
+        tile_sa.entries[tile_id].skip_iter = 0ul;
+        tile_sa.entries[tile_id].skip_ref_iter = 0ul;
+        s_stop = 0u;
+        s_interior = 0u;
+        s_cp_skip = 0ul;
+
+        uint tx = tile_id % tiles_x;
+        uint ty = tile_id / tiles_x;
+        uvec2 extent = uvec2(iteration_info_settings.extent);
+        Fex inv_div = render_meta.divisor;
+        vec2 mid_off = (vec2(float(tx * 16u) + 7.5, float(ty * 16u) + 7.5) - vec2(extent) * 0.5) / render_meta.clarity_multiplier;
+        dc_mid = fex_complex_cast(fex_complex_div(fex_complex(mid_off), inv_div)) + render_meta.offset;
+
+        Fex r_tile = fex_div(fex(10.6066017 / render_meta.clarity_multiplier), inv_div);
+        fex_normalize(r_tile);
+        scale_s = r_tile;
+        cp_scale_s = r_tile;
+
+        float r_tile_val = (r_tile.exponent >= -125 && r_tile.exponent <= 125) ? ldexp(r_tile.mantissa, r_tile.exponent) : 0.0;
+        if (interior_enabled && render_meta.log_zoom < 6.0 && !u128_is_zero(render_meta.max_ref_iteration)) {
+            vec2 c_mid = render_meta.orbit[1] + dc_mid;
+            float rv = r_tile_val * INV_SQRT2;
+            vec2 c0 = c_mid + vec2(-rv, -rv);
+            vec2 c1 = c_mid + vec2( rv, -rv);
+            vec2 c2 = c_mid + vec2(-rv,  rv);
+            vec2 c3 = c_mid + vec2( rv,  rv);
+            bool in_cardioid = c_mid.x < 0.25 - 4.0 * r_tile_val && check_cardioid(c_mid) &&
+                               check_cardioid(c0) && check_cardioid(c1) && check_cardioid(c2) && check_cardioid(c3);
+            bool in_bulb2 = check_bulb2(c_mid) &&
+                            check_bulb2(c0) && check_bulb2(c1) && check_bulb2(c2) && check_bulb2(c3);
+            if (in_cardioid || in_bulb2) {
+                tile_sa.entries[tile_id].skip_iter = UINT64_MAX;
+                s_stop = 1u;
+            }
+        }
+
+        cur_orbit = render_meta.orbit[0];
+        s_two_zm = cur_orbit * 2.0;
+        s_s_val = r_tile_val;
+        s_inv_2s = 1.0;
+    }
+
+    barrier();
+    if (s_stop != 0u) {
+        return;
+    }
+
+    vec2 my_tb = vec2(0.0);
+    vec2 cp_tb = vec2(0.0);
+    vec2 my_tw = vec2(0.0);
+
+    const uint VAL_STRIDE = 16u;
+
+    for (uint step = 1u; step <= max_steps; ++step) {
+        vec2 two_zm = s_two_zm;
+        float s_val = s_s_val;
+        float inv_2s = s_inv_2s;
+
+        if (lane < deg) {
+            vec2 acc = complex_mul(two_zm, my_tb);
+            int k = int(lane);
+            int half_k = k >> 1;
+            for (int j = 0; j < half_k; ++j) {
+                acc += 2.0 * complex_mul(s_tb[j], s_tb[k - 1 - j]);
+            }
+            if ((k & 1) != 0) {
+                acc += complex_mul(s_tb[half_k], s_tb[half_k]);
+            }
+            if (lane == 0u) {
+                acc.x += inv_2s;
+            }
+            my_tb = acc;
+            float v = max(abs(my_tb.x), abs(my_tb.y));
+            int m_k = 0;
+            if (v > 0.0) {
+                int exp_k = 0;
+                frexp(v, exp_k);
+                m_k = exp_k / int(lane + 1u);
+            }
+            s_m[lane] = m_k;
+        } else if (lane >= 12u) {
+            my_tw = complex_mul(two_zm, my_tw) + s_val * complex_mul(my_tw, my_tw) + inv_2s * my_u;
+        }
+
+        if (lane == 0u) {
+            vec2 old_ptbz = cur_orbit * 2.0 + dz_mid;
+            dz_mid = complex_mul(old_ptbz, dz_mid) + dc_mid;
+            ++ref_iter_mid;
+            cur_orbit = render_meta.orbit[compress(u128_from_u64(ref_iter_mid))];
+            vec2 z_new = cur_orbit + dz_mid;
+            float z_new2 = norm2(z_new);
+            uint rebased = 0u;
+            if (u128_eq(u128_from_u64(ref_iter_mid), render_meta.max_ref_iteration) || max(z_new) < max(dz_mid)) {
+                ref_iter_mid = 0ul;
+                dz_mid = z_new;
+                cur_orbit = render_meta.orbit[0];
+                rebased = 1u;
+            }
+            s_z_new = z_new;
+            s_z_new2 = z_new2;
+            s_rebased = rebased;
+            s_two_zm = (cur_orbit + dz_mid) * 2.0;
+            if (z_new2 >= bailout2 || isnan(z_new2)) {
+                s_stop = 1u;
+            }
+        }
+
+        barrier();
+        if (s_stop != 0u) {
+            break;
+        }
+
+        int max_m = 0;
+        for (uint k = 0u; k < deg; ++k) {
+            max_m = max(max_m, s_m[k]);
+        }
+        if (max_m >= 2) {
+            max_m = min(max_m, 120 / int(deg));
+            if (lane < deg) {
+                my_tb = ldexp(my_tb, ivec2(-int(lane + 1u) * max_m));
+            } else if (lane >= 12u) {
+                my_tw = ldexp(my_tw, ivec2(-max_m));
+            }
+            if (lane == 0u) {
+                s_exp += max_m;
+                scale_s.exponent += max_m;
+                if (scale_s.exponent > 100) {
+                    s_stop = 1u;
+                }
+                s_s_val = (scale_s.exponent >= -125 && scale_s.exponent <= 125) ? ldexp(scale_s.mantissa, scale_s.exponent) : 0.0;
+                s_inv_2s = (s_exp <= 125) ? ldexp(1.0, -s_exp) : 0.0;
+            }
+        }
+
+        if (lane < deg) {
+            s_tb[lane] = my_tb;
+        }
+        barrier();
+        if (s_stop != 0u) {
+            break;
+        }
+
+        bool do_val = ((step & (VAL_STRIDE - 1u)) == 0u || step == max_steps);
+        bool do_int = (s_rebased != 0u && interior_enabled);
+        if (do_val || do_int) {
+            float s_val_v = s_s_val;
+            if (lane < deg) {
+                s_len[lane] = length(my_tb);
+            } else if (lane >= 12u) {
+                uint c = lane - 12u;
+                s_safe[c] = (norm2(s_z_new + s_val_v * my_tw) < bailout2) ? 1u : 0u;
+                vec2 su = my_u * s_val_v;
+                vec2 acc = s_tb[deg - 1u];
+                for (uint k = deg - 1u; k > 0u; --k) {
+                    acc = complex_mul(acc, su) + s_tb[k - 1u];
+                }
+                vec2 tw_sa = complex_mul(acc, my_u);
+                s_err[c] = length(tw_sa - my_tw);
+                s_min_w[c] = length(my_tw);
+            }
+            barrier();
+
+            if (lane == 0u) {
+                s_commit = 0u;
+                float sum_b = 0.0;
+                float sp = s_val_v;
+                float sp_prev = 1.0;
+                for (uint k = 0u; k < deg; ++k) {
+                    sum_b += s_len[k] * sp;
+                    sp_prev = sp;
+                    sp *= s_val_v;
+                }
+                float tail_mag = (deg > 1u && s_val_v > 0.0) ? (s_len[deg - 1u] * (sp_prev / s_val_v)) : 0.0;
+                bool safe_esc = (sqrt(s_z_new2) + sum_b < bailout_safe) &&
+                                (s_safe[0] != 0u) && (s_safe[1] != 0u) && (s_safe[2] != 0u) && (s_safe[3] != 0u);
+                float max_err = max(max(s_err[0], s_err[1]), max(s_err[2], s_err[3]));
+                float min_w_raw = min(min(s_min_w[0], s_min_w[1]), min(s_min_w[2], s_min_w[3]));
+                float min_w = max(min_w_raw, 1.0e-12);
+                bool valid = safe_esc && s_val_v > 0.0 && s_len[0] > 1.0e-20 && min_w_raw > 1.0e-20 &&
+                             !isnan(max_err) && !isinf(max_err) && !isnan(s_len[0]) && !isinf(s_len[0]) &&
+                             max_err <= eps * min_w && tail_mag <= eps * s_len[0];
+
+                if (do_int) {
+                    uint filled = min(pdz_count, 8u);
+                    bool mid_hit = false;
+                    for (uint j = 0u; j < filled; ++j) {
+                        float d_mid = max(pdz[j] - dz_mid);
+                        if (d_mid + pdz_rad[j] + sum_b < render_meta.interior_radius) {
+                            if (valid) {
+                                s_interior = 1u;
+                            }
+                            break;
+                        }
+                        if (d_mid < render_meta.interior_radius) {
+                            mid_hit = true;
+                        }
+                    }
+                    pdz[pdz_count & 7u] = dz_mid;
+                    pdz_rad[pdz_count & 7u] = sum_b;
+                    pdz_count = pdz_count < 8u ? (pdz_count + 1u) : (8u | ((pdz_count + 1u) & 7u));
+                    if (s_interior == 0u && mid_hit) {
+                        ++mid_int_hits;
+                        if (mid_int_hits >= 2u) {
+                            if (valid) {
+                                s_cp_skip = uint64_t(step);
+                                cp_ref = ref_iter_mid;
+                                cp_dz_mid = dz_mid;
+                                cp_scale_s = scale_s;
+                                s_commit = 1u;
+                            }
+                            s_stop = 1u;
+                        }
+                    }
+                }
+
+                if (s_interior == 0u && s_stop == 0u && do_val) {
+                    if (!valid) {
+                        s_stop = 1u;
+                    } else {
+                        s_cp_skip = uint64_t(step);
+                        cp_ref = ref_iter_mid;
+                        cp_dz_mid = dz_mid;
+                        cp_scale_s = scale_s;
+                        s_commit = 1u;
+                    }
+                }
+            }
+            barrier();
+
+            if (s_interior != 0u) {
+                if (lane == 0u) {
+                    tile_sa.entries[tile_id].skip_iter = UINT64_MAX;
+                }
+                return;
+            }
+            if (s_commit != 0u && lane < deg) {
+                cp_tb = my_tb;
+            }
+            if (s_stop != 0u) {
+                break;
+            }
+        }
+    }
+
+    if (s_cp_skip >= 16ul || u128_ge(u128_from_u64(s_cp_skip), render_meta.max_iteration)) {
+        if (lane == 0u) {
+            tile_sa.entries[tile_id].skip_iter = s_cp_skip;
+            tile_sa.entries[tile_id].skip_ref_iter = cp_ref;
+            tile_sa.entries[tile_id].dz_mid = cp_dz_mid;
+            tile_sa.entries[tile_id].scale_s = cp_scale_s;
+        }
+        if (lane < deg) {
+            tile_sa.entries[tile_id].tb[lane] = cp_tb;
+        }
+    }
+}

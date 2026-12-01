@@ -1,0 +1,704 @@
+#version 450
+// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-27, 2026-11-28
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+#include <common.glsl>
+#include <mpa.glsl>
+
+// define descriptors
+#define DESC_ITERATION 0
+#define DESC_ITERATION_BUFFER_ACCESS writeonly
+#define DESC_RENDER_META 1
+#define DESC_BATCH_RESULT 2
+#define DESC_BATCH_RESULT_ACTIVE_LIST
+
+// include descriptors
+#include <desc_iteration.glsl>
+#include <desc_render_meta_fex.glsl>
+#include <desc_batch_result.glsl>
+
+// include utilities
+#include <utils_perturbation.glsl>
+#include <utils_complex.glsl>
+#include <utils_fex.glsl>
+
+layout (constant_id = 0) const uint ignore_mpa = 0;
+layout (constant_id = 2) const uint use_at = 0;
+
+layout (local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+shared uint wg_stats[4];
+
+// Check only radius during MPA level scan so failed checks skip reading full FexPA entries.
+bool lookup_index(UInt128 ref_iteration, FexComplex dz, FexComplex dc, bool mpa_dc_guard, out uint pa_idx) {
+    if (u128_is_zero(ref_iteration)) {
+        return false;
+    }
+
+    uint base;
+    uint levels;
+    if (!srpc_get_mpa_mapper(ref_iteration, base, levels)) {
+        return false;
+    }
+
+    Fex dz_mag = max(dz);
+    if (!mpa_dc_guard) {
+        if (!fex_lt(dz_mag, mp_table_data.table[base].radius)) {
+            return false;
+        }
+        pa_idx = base;
+        for (uint j = levels; j > 1u; --j) {
+            uint idx = base + j - 1u;
+            if (fex_lt(dz_mag, mp_table_data.table[idx].radius)) {
+                pa_idx = idx;
+                break;
+            }
+        }
+        return true;
+    }
+
+    // Enforce |an|*|dz| + |bn|*|dc| < |an|*radius when |dc| may exceed the reference's build dcMax.
+    Fex dc_mag = max(dc);
+    for (uint j = levels; j > 0u; --j) {
+        uint idx = base + j - 1u;
+        Fex rad = mp_table_data.table[idx].radius;
+        if (fex_lt(dz_mag, rad) && fex_lt(dc_mag, rad)) {
+            FexPA cand = mp_table_data.table[idx];
+            Fex an_mag = max(cand.an);
+            if (an_mag.mantissa > 0.0) {
+                Fex bn_mag = max(cand.bn);
+                Fex lhs = fex_add(fex_mul(an_mag, dz_mag), fex_mul(bn_mag, dc_mag));
+                Fex rhs = fex_mul(an_mag, rad);
+                if (fex_lt(lhs, rhs)) {
+                    pa_idx = idx;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+FexComplex apply(FexPA pa, FexComplex dz, FexComplex dc) {
+    return fex_complex_add(fex_complex_mul(pa.an, dz), fex_complex_mul(pa.bn, dc));
+}
+
+// Analytical main cardioid, period-2 bulb, and real-axis check matching MB2Perturbator::checkInteriorBasic.
+bool check_interior_basic(vec2 c) {
+    if (c.y == 0.0 && c.x < 0.25 && c.x >= -2.0) {
+        return true;
+    }
+    // Cancellation-free cardioid and period-2 bulb checks near (-0.75, 0) and (-1.25, 0).
+    float a = c.x - 0.25;
+    float b = c.x + 0.75;
+    float y2 = c.y * c.y;
+    float q = a * a + y2;
+    if (q * (a * b + y2) < 0.25 * y2) {
+        return true;
+    }
+    return b * (c.x + 1.25) + y2 < 0.0;
+}
+
+// Periodic-point rebase history check matching MB2Perturbator::checkInteriorAndApply.
+bool check_interior_and_apply(uint index, FexComplex dz) {
+    uint count = interior_history.data[index].count;
+    uint filled = min(count, 8u);
+    for (uint k = 0u; k < filled; ++k) {
+        Fex rad = max(fex_complex_sub(interior_history.data[index].pdz[k], dz));
+        if (fex_lt(rad, render_meta.interior_radius)) {
+            return true;
+        }
+    }
+    interior_history.data[index].pdz[count & 7u] = dz;
+    interior_history.data[index].count = count < 8u ? (count + 1u) : (8u | ((count + 1u) & 7u));
+    return false;
+}
+
+// Coalesce active-queue appends per subgroup without workgroup barriers.
+void emit_subgroup_active(bool emit_active, uint emit_index) {
+    uvec4 emit_ballot = subgroupBallot(emit_active);
+    uint emit_count = subgroupBallotBitCount(emit_ballot);
+    if (emit_count > 0u) {
+        uint emit_base = 0u;
+        if (subgroupElect()) {
+            emit_base = atomicAdd(active_ctrl.out_count, emit_count);
+        }
+        emit_base = subgroupBroadcastFirst(emit_base);
+        if (emit_active) {
+            uint slot = emit_base + subgroupBallotExclusiveBitCount(emit_ballot);
+            if (active_ctrl.parity == 0u) {
+                active_queue_b.indices[slot] = emit_index;
+            } else {
+                active_queue_a.indices[slot] = emit_index;
+            }
+        }
+    }
+}
+
+// Load one pixel slot, run basic-interior and Tile-SA checks, and prepare AT inputs if eligible.
+void load_and_prep_pixel(uint my_slot, uvec2 extent, uint tiles_x, bool interior_enabled, bool tile_sa_enabled,
+                         bool hold_on_max, inout uint local_interior, inout uint local_hit_max,
+                         out uint out_index, out FexComplex out_dz, out UInt128 out_iteration, out UInt128 out_ref_iteration,
+                         out float out_curr_distance2, out bool out_valid, out bool out_at_run, out bool out_at_resuming,
+                         out vec2 out_cw, out vec2 out_w, out uint64_t out_rem_at) {
+    out_index = 0u;
+    out_dz = fex_complex(vec2(0.0));
+    out_iteration = u128_zero();
+    out_ref_iteration = u128_zero();
+    out_curr_distance2 = 0.0;
+    out_valid = false;
+    out_at_run = false;
+    out_at_resuming = false;
+    out_cw = vec2(0.0);
+    out_w = vec2(0.0);
+    out_rem_at = 0ul;
+
+    uint px = 0u;
+    uint py = 0u;
+    if (active_ctrl.mode == 0u) {
+        uint tile_id = my_slot >> 8u;
+        uint local_id = my_slot & 255u;
+        px = (tile_id % tiles_x) * 16u + (local_id & 15u);
+        py = (tile_id / tiles_x) * 16u + (local_id >> 4u);
+        if (px >= extent.x || py >= extent.y) {
+            return;
+        }
+        out_index = py * extent.x + px;
+        batch_result_data.completed[out_index] = 0;
+        if (interior_enabled) interior_history.data[out_index].count = 0u;
+    } else if (active_ctrl.mode == 2u) {
+        uint tile_id = my_slot >> 8u;
+        uint local_id = my_slot & 255u;
+        px = (tile_id % tiles_x) * 16u + (local_id & 15u);
+        py = (tile_id / tiles_x) * 16u + (local_id >> 4u);
+        if (px >= extent.x || py >= extent.y) {
+            return;
+        }
+        out_index = py * extent.x + px;
+        if (batch_result_data.completed[out_index] != 2u) {
+            return;
+        }
+        batch_result_data.completed[out_index] = 0u;
+        out_dz = batch_data.staging_values[out_index].dz;
+        out_iteration = batch_data.staging_values[out_index].iteration;
+        out_ref_iteration = batch_data.staging_values[out_index].ref_iteration;
+        out_curr_distance2 = batch_data.staging_values[out_index].distance2;
+    } else {
+        out_index = active_ctrl.parity == 0u ? active_queue_a.indices[my_slot] : active_queue_b.indices[my_slot];
+        if (batch_result_data.completed[out_index] != 0) {
+            return;
+        }
+        px = out_index % extent.x;
+        py = out_index / extent.x;
+        out_dz = batch_data.staging_values[out_index].dz;
+        out_iteration = batch_data.staging_values[out_index].iteration;
+        out_ref_iteration = batch_data.staging_values[out_index].ref_iteration;
+        out_curr_distance2 = batch_data.staging_values[out_index].distance2;
+    }
+
+    if (active_ctrl.mode == 0u && interior_enabled && u128_is_zero(out_iteration) && render_meta.log_zoom < 6.0 && !u128_is_zero(render_meta.max_ref_iteration)) {
+        FexComplex dc_basic = fex_complex_add(offset_conversion(uvec2(px, py), extent), render_meta.offset);
+        vec2 c_basic = fex_complex_cast(fex_complex_add(render_meta.orbit[1], dc_basic));
+        if (check_interior_basic(c_basic)) {
+            iteration_settings.iterations[out_index] = u128_to_dd(render_meta.max_iteration);
+            batch_data.staging_values[out_index].iteration = u128_from_u64(1ul);
+            batch_result_data.completed[out_index] = hold_on_max ? 3u : 1u;
+            ++local_interior;
+            return;
+        }
+    }
+
+    if (active_ctrl.mode == 0u && tile_sa_enabled && u128_is_zero(out_iteration) && u128_is_zero(out_ref_iteration)) {
+        uint sa_tile_id = (py >> 4u) * tiles_x + (px >> 4u);
+        uint64_t sk = tile_sa.entries[sa_tile_id].skip_iter;
+        if (sk == UINT64_MAX) {
+            iteration_settings.iterations[out_index] = u128_to_dd(render_meta.max_iteration);
+            batch_data.staging_values[out_index].iteration = u128_from_u64(1ul);
+            batch_result_data.completed[out_index] = hold_on_max ? 3u : 1u;
+            ++local_interior;
+            return;
+        } else if (!hold_on_max && u128_ge(u128_from_u64(sk), render_meta.max_iteration)) {
+            iteration_settings.iterations[out_index] = u128_to_dd(render_meta.max_iteration);
+            batch_data.staging_values[out_index].iteration = u128_from_u64(1ul);
+            batch_result_data.completed[out_index] = 1u;
+            ++local_hit_max;
+            return;
+        } else if (sk > 0ul) {
+            uint deg = tile_sa.header.degree;
+            const float inv_r_px = 1.0 / 10.6066017;
+            vec2 u = vec2((float(px) - (float(px & ~15u) + 7.5)) * inv_r_px,
+                          (float(py) - (float(py & ~15u) + 7.5)) * inv_r_px);
+            Fex scale_s = tile_sa.entries[sa_tile_id].scale_s;
+            float s_val = (scale_s.exponent >= -125 && scale_s.exponent <= 125) ? ldexp(scale_s.mantissa, scale_s.exponent) : 0.0;
+            vec2 su = u * s_val;
+            vec2 acc = tile_sa.entries[sa_tile_id].tb[deg - 1u];
+            for (uint k = deg - 1u; k > 0u; --k) {
+                acc = complex_mul(acc, su) + tile_sa.entries[sa_tile_id].tb[k - 1u];
+            }
+            FexComplex dz_loc = fex_complex_mul(fex_complex(complex_mul(acc, u)), scale_s);
+            out_dz = fex_complex_add(tile_sa.entries[sa_tile_id].dz_mid, dz_loc);
+            fex_complex_try_normalize(out_dz);
+            out_iteration = u128_from_u64(sk);
+            out_ref_iteration = u128_from_u64(tile_sa.entries[sa_tile_id].skip_ref_iter);
+            FexComplex z_sk = fex_complex_add(render_meta.orbit[compress(out_ref_iteration)], out_dz);
+            out_curr_distance2 = norm2(fex_complex_cast(z_sk));
+            if (u128_eq(out_ref_iteration, render_meta.max_ref_iteration) || fex_lt(max(z_sk), max(out_dz))) {
+                out_ref_iteration = u128_zero();
+                out_dz = z_sk;
+                fex_complex_try_normalize(out_dz);
+            }
+        }
+    }
+
+    // Approximation Transform (AT) adapted from FractalShark (https://github.com/mattsaccount364/FractalShark, GPL-3.0).
+    if (use_at != 0u && at_meta.enabled != 0u &&
+        ((u128_is_zero(out_iteration) && u128_is_zero(out_ref_iteration)) || u128_eq(out_ref_iteration, u128_max_val()))) {
+        FexComplex dc_fex = fex_complex_add(offset_conversion(uvec2(px, py), extent), render_meta.offset);
+        fex_normalize(dc_fex.re);
+        fex_normalize(dc_fex.im);
+        bool at_resuming = u128_eq(out_ref_iteration, u128_max_val());
+        bool at_eligible = at_resuming ||
+                           (u128_ge(render_meta.max_iteration, at_meta.step_length) &&
+                            !fex_gt(max(dc_fex), at_meta.threshold_c));
+        if (at_eligible) {
+            FexComplex cw_fex = fex_complex_add(fex_complex_mul(dc_fex, at_meta.c_coeff), at_meta.ref_c);
+            fex_normalize(cw_fex.re);
+            fex_normalize(cw_fex.im);
+            bool cw_zero = (cw_fex.re.mantissa == 0.0 && cw_fex.im.mantissa == 0.0);
+            int cw_exp = max(cw_fex.re.mantissa != 0.0 ? cw_fex.re.exponent : -1000000,
+                             cw_fex.im.mantissa != 0.0 ? cw_fex.im.exponent : -1000000);
+            if (at_resuming || cw_zero || (cw_exp >= -50 && cw_exp <= 50)) {
+                out_at_run = true;
+                out_at_resuming = at_resuming;
+                out_cw = fex_complex_cast(cw_fex);
+                out_w = at_resuming ? fex_complex_cast(out_dz) : vec2(0.0);
+                out_rem_at = u128_div_u128_sat64(u128_sub(render_meta.max_iteration, out_iteration), at_meta.step_length);
+            }
+        }
+    }
+
+    out_valid = true;
+}
+
+// Apply hoisted AT step count, stage/complete interior pixels, or convert back to perturbation dz.
+void finalize_at_pixel(uint idx, vec2 w, uint at_steps, bool at_exited, bool at_resuming, uint64_t rem_at,
+                       bool hold_on_max, inout uint local_hit_max,
+                       inout UInt128 iter, inout UInt128 ref_iter, inout FexComplex dz_val, inout float dist2,
+                       out uint batch_iter, out bool emit_act, out uint emit_idx, inout bool valid) {
+    batch_iter = 0u;
+    emit_act = false;
+    emit_idx = 0u;
+    iter = u128_add(iter, u128_mul_u32_u128_sat(at_steps, at_meta.step_length));
+    rem_at -= uint64_t(at_steps);
+    if (!at_exited && rem_at > 0ul) {
+        iteration_settings.iterations[idx] = u128_to_dd(iter);
+        batch_data.staging_values[idx].dz = fex_complex(w);
+        batch_data.staging_values[idx].ref_iteration = u128_max_val();
+        batch_data.staging_values[idx].iteration = iter;
+        batch_data.staging_values[idx].distance2 = 0.0;
+        emit_act = true;
+        emit_idx = idx;
+        valid = false;
+    } else if (u128_ge(iter, render_meta.max_iteration)) {
+        iteration_settings.iterations[idx] = u128_to_dd(render_meta.max_iteration);
+        if (hold_on_max) {
+            batch_data.staging_values[idx].dz = fex_complex(w);
+            batch_data.staging_values[idx].ref_iteration = u128_max_val();
+            batch_data.staging_values[idx].iteration = iter;
+            batch_data.staging_values[idx].distance2 = 0.0;
+            batch_result_data.completed[idx] = 2u;
+        } else {
+            batch_data.staging_values[idx].iteration = u128_from_u64(1ul);
+            batch_result_data.completed[idx] = 1u;
+        }
+        ++local_hit_max;
+        valid = false;
+    } else {
+        ref_iter = u128_zero();
+        if (at_steps > 0u || at_resuming) {
+            FexComplex w_fex = fex_complex(w);
+            fex_normalize(w_fex.re);
+            fex_normalize(w_fex.im);
+            dz_val = fex_complex_mul(w_fex, at_meta.inv_z_coeff);
+            fex_complex_try_normalize(dz_val);
+            dist2 = norm2(fex_complex_cast(dz_val));
+            batch_iter = (at_steps + 15u) / 16u;
+        }
+    }
+}
+
+// Persistent Threads with Intra-Warp Dynamic Work Refill (Aila & Laine, HPG 2009; Tzeng et al., HPG 2010).
+void main() {
+    uvec2 extent = uvec2(iteration_info_settings.extent);
+    if (active_ctrl.mode == 3u) {
+        uint total_px = extent.x * extent.y;
+        uint stride = gl_NumWorkGroups.x * gl_NumWorkGroups.y * 256u;
+        uint tid = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u + gl_LocalInvocationIndex;
+        for (uint idx = tid; idx < total_px; idx += stride) {
+            uint c = batch_result_data.completed[idx];
+            if (c == 2u || c == 3u) {
+                iteration_settings.iterations[idx] = u128_to_dd(render_meta.max_iteration);
+                batch_result_data.completed[idx] = 1u;
+            }
+        }
+        return;
+    }
+
+    if (gl_LocalInvocationIndex == 0u) {
+        wg_stats[0] = 0u;
+        wg_stats[1] = 0u;
+        wg_stats[2] = 0u;
+        wg_stats[3] = 0u;
+    }
+    barrier();
+
+    uint tiles_x = (extent.x + 15u) >> 4u;
+    uint tiles_y = (extent.y + 15u) >> 4u;
+    uint total_work = (active_ctrl.mode == 1u) ? active_ctrl.in_count : (tiles_x * tiles_y * 256u);
+    uint batch_size = active_ctrl.batch_size;
+    bool interior_enabled = (render_meta.interior_detect_enabled & 1u) != 0u;
+    bool tile_sa_enabled = (render_meta.interior_detect_enabled & 4u) != 0u;
+    bool mpa_dc_guard = (render_meta.interior_detect_enabled & 16u) != 0u;
+    bool hold_on_max = (active_ctrl.auto_extend_hold != 0u);
+    UInt128 late_window = u128_sub(render_meta.max_iteration, u128_shr(render_meta.max_iteration, 2));
+    uint local_escaped = 0u;
+    uint local_escaped_late = 0u;
+    uint local_interior = 0u;
+    uint local_hit_max = 0u;
+    float bailout2 = render_meta.bailout * render_meta.bailout;
+    bool at_active = (use_at != 0u && at_meta.enabled != 0u);
+    bool dual_at = (at_active && !tile_sa_enabled && total_work >= 8192u);
+    float at_sqr_esc = at_active ? at_meta.sqr_escape_radius : 0.0;
+    float at_safe_cw_bound = at_active ? (0.99 * (at_sqr_esc - sqrt(at_sqr_esc))) : 0.0;
+    uint64_t at_budget64 = uint64_t(batch_size) * 16ul;
+
+    const uint REFILL_QUANTUM = 64u;
+    uint subgroup_active = subgroupBallotBitCount(subgroupBallot(true));
+    uint refill_threshold = max(1u, subgroup_active >> 2u);
+
+    bool has_work = false;
+    bool has_deferred = false;
+    uint deferred_index = 0u;
+    uint deferred_batch_iter = 0u;
+    bool work_exhausted = (total_work == 0u);
+
+    uint index = 0u;
+    FexComplex dz = fex_complex(vec2(0.0));
+    FexComplex dc = fex_complex(vec2(0.0));
+    FexComplex cur_orbit = fex_complex(vec2(0.0));
+    UInt128 iteration = u128_zero();
+    UInt128 ref_iteration = u128_zero();
+    float prev_distance2 = 0.0;
+    float curr_distance2 = 0.0;
+    uint batch_iteration = 0u;
+
+    while (true) {
+        if (use_at != 0u && !has_work && has_deferred) {
+            index = deferred_index;
+            batch_iteration = deferred_batch_iter;
+            has_deferred = false;
+            uint dpx = index % extent.x;
+            uint dpy = index / extent.x;
+            dz = batch_data.staging_values[index].dz;
+            iteration = batch_data.staging_values[index].iteration;
+            ref_iteration = batch_data.staging_values[index].ref_iteration;
+            curr_distance2 = batch_data.staging_values[index].distance2;
+            prev_distance2 = 0.0;
+            dc = fex_complex_add(offset_conversion(uvec2(dpx, dpy), extent), render_meta.offset);
+            cur_orbit = render_meta.orbit[compress(ref_iteration)];
+            has_work = true;
+        }
+
+        uvec4 need_ballot = subgroupBallot(!has_work);
+        uint need_count = subgroupBallotBitCount(need_ballot);
+        uint active_count = subgroup_active - need_count;
+        bool emit_active = false;
+        uint emit_index = 0u;
+        bool emit_active1 = false;
+        uint emit_index1 = 0u;
+
+        if (!work_exhausted && (active_count == 0u || need_count >= refill_threshold)) {
+            uint fetch_count = dual_at ? (need_count * 2u) : need_count;
+            uint base_slot = 0u;
+            if (subgroupElect()) {
+                base_slot = atomicAdd(active_ctrl.work_cursor, fetch_count);
+            }
+            base_slot = subgroupBroadcastFirst(base_slot);
+            if (base_slot + fetch_count >= total_work) {
+                work_exhausted = true;
+            }
+            if (!has_work) {
+                uint lane_rank = subgroupBallotExclusiveBitCount(need_ballot);
+                uint idx0 = 0u, idx1 = 0u;
+                FexComplex dz0 = fex_complex(vec2(0.0)), dz1 = fex_complex(vec2(0.0));
+                UInt128 iter0 = u128_zero(), iter1 = u128_zero();
+                UInt128 ref_iter0 = u128_zero(), ref_iter1 = u128_zero();
+                float dist2_0 = 0.0, dist2_1 = 0.0;
+                uint batch_iter0 = 0u, batch_iter1 = 0u;
+                bool valid0 = false, valid1 = false;
+                bool at_run0 = false, at_run1 = false;
+                bool at_res0 = false, at_res1 = false;
+                vec2 cw0 = vec2(0.0), cw1 = vec2(0.0);
+                vec2 w0 = vec2(0.0), w1 = vec2(0.0);
+                uint64_t rem0 = 0ul, rem1 = 0ul;
+
+                uint n_fetch = dual_at ? 2u : 1u;
+                for (uint p = 0u; p < n_fetch; ++p) {
+                    uint my_slot = base_slot + lane_rank + (p == 0u ? 0u : need_count);
+                    if (my_slot < total_work) {
+                        uint l_idx;
+                        FexComplex l_dz;
+                        vec2 l_cw, l_w;
+                        UInt128 l_iter, l_ref;
+                        uint64_t l_rem;
+                        float l_d2;
+                        bool l_val, l_at, l_res;
+                        load_and_prep_pixel(my_slot, extent, tiles_x, interior_enabled, tile_sa_enabled,
+                                            hold_on_max, local_interior, local_hit_max,
+                                            l_idx, l_dz, l_iter, l_ref, l_d2, l_val, l_at, l_res, l_cw, l_w, l_rem);
+                        if (p == 0u) {
+                            idx0 = l_idx; dz0 = l_dz; iter0 = l_iter; ref_iter0 = l_ref; dist2_0 = l_d2;
+                            valid0 = l_val; at_run0 = l_at; at_res0 = l_res; cw0 = l_cw; w0 = l_w; rem0 = l_rem;
+                        } else {
+                            idx1 = l_idx; dz1 = l_dz; iter1 = l_iter; ref_iter1 = l_ref; dist2_1 = l_d2;
+                            valid1 = l_val; at_run1 = l_at; at_res1 = l_res; cw1 = l_cw; w1 = l_w; rem1 = l_rem;
+                        }
+                    }
+                }
+
+                if (use_at != 0u) {
+                    uint lim0 = (valid0 && at_run0) ? uint(min(min(at_budget64, rem0), uint64_t(0x7fffffffu))) : 0u;
+                    uint lim1 = (dual_at && valid1 && at_run1) ? uint(min(min(at_budget64, rem1), uint64_t(0x7fffffffu))) : 0u;
+                    uint steps0 = 0u, steps1 = 0u;
+                    bool hit_esc0 = false, hit_esc1 = false;
+                    bool exited0 = false, exited1 = false;
+
+                    if (dual_at && valid0 && at_run0 && valid1 && at_run1) {
+                        at_run_dual_core_fp32(w0, cw0, lim0, steps0, hit_esc0,
+                                              w1, cw1, lim1, steps1, hit_esc1,
+                                              at_sqr_esc, at_safe_cw_bound);
+                    }
+
+                    uint tail_mask = ((valid0 && at_run0 && (hit_esc0 || steps0 < lim0)) ? 1u : 0u) |
+                                     ((dual_at && valid1 && at_run1 && (hit_esc1 || steps1 < lim1)) ? 2u : 0u);
+                    while (tail_mask != 0u) {
+                        bool do1 = (tail_mask & 1u) == 0u;
+                        vec2 wt = do1 ? w1 : w0;
+                        vec2 cwt = do1 ? cw1 : cw0;
+                        uint limt = do1 ? lim1 : lim0;
+                        uint stepst = do1 ? steps1 : steps0;
+                        bool skipt = do1 ? hit_esc1 : hit_esc0;
+                        bool exitt = false;
+                        at_run_single_fp32(wt, cwt, limt, at_sqr_esc, at_safe_cw_bound, skipt, stepst, exitt);
+                        if (do1) {
+                            w1 = wt; steps1 = stepst; exited1 = exitt;
+                            tail_mask &= ~2u;
+                        } else {
+                            w0 = wt; steps0 = stepst; exited0 = exitt;
+                            tail_mask &= ~1u;
+                        }
+                    }
+
+                    uint fin_mask = ((valid0 && at_run0) ? 1u : 0u) | ((dual_at && valid1 && at_run1) ? 2u : 0u);
+                    while (fin_mask != 0u) {
+                        bool do1 = (fin_mask & 1u) == 0u;
+                        uint f_idx = do1 ? idx1 : idx0;
+                        vec2 f_w = do1 ? w1 : w0;
+                        uint f_steps = do1 ? steps1 : steps0;
+                        bool f_exit = do1 ? exited1 : exited0;
+                        bool f_res = do1 ? at_res1 : at_res0;
+                        uint64_t f_rem = do1 ? rem1 : rem0;
+                        UInt128 f_iter = do1 ? iter1 : iter0;
+                        UInt128 f_ref = do1 ? ref_iter1 : ref_iter0;
+                        FexComplex f_dz = do1 ? dz1 : dz0;
+                        float f_d2 = do1 ? dist2_1 : dist2_0;
+                        bool f_val = true;
+                        uint f_bi;
+                        bool f_ea;
+                        uint f_ei;
+                        finalize_at_pixel(f_idx, f_w, f_steps, f_exit, f_res, f_rem,
+                                          hold_on_max, local_hit_max,
+                                          f_iter, f_ref, f_dz, f_d2, f_bi, f_ea, f_ei, f_val);
+                        if (do1) {
+                            iter1 = f_iter; ref_iter1 = f_ref; dz1 = f_dz; dist2_1 = f_d2;
+                            batch_iter1 = f_bi; emit_active1 = f_ea; emit_index1 = f_ei; valid1 = f_val;
+                            fin_mask &= ~2u;
+                        } else {
+                            iter0 = f_iter; ref_iter0 = f_ref; dz0 = f_dz; dist2_0 = f_d2;
+                            batch_iter0 = f_bi; emit_active = f_ea; emit_index = f_ei; valid0 = f_val;
+                            fin_mask &= ~1u;
+                        }
+                    }
+                }
+
+                if (valid0) {
+                    index = idx0;
+                    dz = dz0;
+                    iteration = iter0;
+                    ref_iteration = ref_iter0;
+                    curr_distance2 = dist2_0;
+                    prev_distance2 = 0.0;
+                    batch_iteration = batch_iter0;
+                    dc = fex_complex_add(offset_conversion(uvec2(index % extent.x, index / extent.x), extent), render_meta.offset);
+                    cur_orbit = render_meta.orbit[compress(ref_iteration)];
+                    has_work = true;
+                    if (dual_at && valid1) {
+                        if (active_ctrl.mode == 0u || at_run1) {
+                            batch_data.staging_values[idx1].dz = dz1;
+                            batch_data.staging_values[idx1].iteration = iter1;
+                            batch_data.staging_values[idx1].ref_iteration = ref_iter1;
+                            batch_data.staging_values[idx1].distance2 = dist2_1;
+                        }
+                        has_deferred = true;
+                        deferred_index = idx1;
+                        deferred_batch_iter = batch_iter1;
+                    }
+                } else if (dual_at && valid1) {
+                    index = idx1;
+                    dz = dz1;
+                    iteration = iter1;
+                    ref_iteration = ref_iter1;
+                    curr_distance2 = dist2_1;
+                    prev_distance2 = 0.0;
+                    batch_iteration = batch_iter1;
+                    dc = fex_complex_add(offset_conversion(uvec2(index % extent.x, index / extent.x), extent), render_meta.offset);
+                    cur_orbit = render_meta.orbit[compress(ref_iteration)];
+                    has_work = true;
+                }
+            }
+        }
+
+        emit_subgroup_active(emit_active, emit_index);
+        emit_active = false;
+        if (use_at != 0u) {
+            emit_subgroup_active(emit_active1, emit_index1);
+        }
+
+        if (!subgroupAny(has_work)) {
+            if (work_exhausted) {
+                break;
+            }
+            continue;
+        }
+
+        if (has_work) {
+            uint target_batch_iter = min(batch_size, batch_iteration + REFILL_QUANTUM);
+            bool completed_now = false;
+
+            while (u128_lt(iteration, render_meta.max_iteration) && batch_iteration < target_batch_iter) {
+                if (ignore_mpa == 0 && mp_table_info.len != 0) {
+                    uint pa_idx;
+                    if (lookup_index(ref_iteration, dz, dc, mpa_dc_guard, pa_idx)) {
+                        FexPA pa = mp_table_data.table[pa_idx];
+                        if (!u128_is_zero(pa.skip)) {
+                            dz = apply(pa, dz, dc);
+                            // Normalize dz immediately after MPA apply so the next multiplication cannot overflow float mantissa.
+                            fex_complex_try_normalize(dz);
+                            iteration = u128_add(iteration, pa.skip);
+                            ref_iteration = u128_add(ref_iteration, pa.skip);
+                            ++batch_iteration;
+
+                            if (u128_ge(iteration, render_meta.max_iteration)) {
+                                break;
+                            }
+                            cur_orbit = render_meta.orbit[compress(ref_iteration)];
+                            // Refresh curr_distance2 after MPA jump so smooth coloring uses post-jump distance.
+                            curr_distance2 = norm2(fex_complex_cast(fex_complex_add(cur_orbit, dz)));
+                        }
+                    }
+                }
+
+                if (u128_ne(ref_iteration, render_meta.max_ref_iteration)) {
+                    FexComplex oldZ2 = fex_complex_mul(cur_orbit, fex(2));
+                    FexComplex oldPtbz = fex_complex_add(oldZ2, dz);
+
+                    dz = fex_complex_add(fex_complex_mul(oldPtbz, dz), dc);
+
+                    ref_iteration = u128_add_u64(ref_iteration, 1ul);
+                    iteration = u128_add_u64(iteration, 1ul);
+                    ++batch_iteration;
+                    cur_orbit = render_meta.orbit[compress(ref_iteration)];
+                }
+
+                FexComplex z = fex_complex_add(cur_orbit, dz);
+                prev_distance2 = curr_distance2;
+                curr_distance2 = norm2(fex_complex_cast(z));
+
+                bool rebased = false;
+                if (u128_eq(ref_iteration, render_meta.max_ref_iteration) || fex_lt(max(z), max(dz))) {
+                    ref_iteration = u128_zero();
+                    dz = z;
+                    cur_orbit = render_meta.orbit[0];
+                    rebased = true;
+                }
+
+                fex_complex_try_normalize(dz);
+
+                if (rebased && interior_enabled && curr_distance2 <= bailout2 && check_interior_and_apply(index, dz)) {
+                    iteration_settings.iterations[index] = u128_to_dd(render_meta.max_iteration);
+                    batch_data.staging_values[index].iteration = u128_from_u64(1ul);
+                    batch_result_data.completed[index] = hold_on_max ? 3u : 1u;
+                    ++local_interior;
+                    completed_now = true;
+                    break;
+                }
+
+                if (!(curr_distance2 <= bailout2)) {
+                    float prev_distance = sqrt(prev_distance2);
+                    float curr_distance = sqrt(curr_distance2);
+                    iteration_settings.iterations[index] = u128_to_dd_frac(iteration, double(get_exterior_double_value_iteration_ratio(prev_distance, curr_distance)));
+                    batch_data.staging_values[index].iteration = u128_from_u64(1ul);
+                    batch_result_data.completed[index] = 1u;
+                    ++local_escaped;
+                    if (u128_ge(iteration, late_window)) {
+                        ++local_escaped_late;
+                    }
+                    completed_now = true;
+                    break;
+                }
+            }
+
+            if (completed_now) {
+                has_work = false;
+            } else if (u128_ge(iteration, render_meta.max_iteration)) {
+                iteration_settings.iterations[index] = u128_to_dd(render_meta.max_iteration);
+                if (hold_on_max) {
+                    batch_data.staging_values[index].dz = dz;
+                    batch_data.staging_values[index].ref_iteration = ref_iteration;
+                    batch_data.staging_values[index].iteration = iteration;
+                    batch_data.staging_values[index].distance2 = curr_distance2;
+                    batch_result_data.completed[index] = 2u;
+                } else {
+                    batch_data.staging_values[index].iteration = u128_from_u64(1ul);
+                    batch_result_data.completed[index] = 1u;
+                }
+                ++local_hit_max;
+                has_work = false;
+            } else if (batch_iteration >= batch_size) {
+                iteration_settings.iterations[index] = u128_to_dd(iteration);
+                batch_data.staging_values[index].dz = dz;
+                batch_data.staging_values[index].ref_iteration = ref_iteration;
+                batch_data.staging_values[index].iteration = iteration;
+                batch_data.staging_values[index].distance2 = curr_distance2;
+                emit_active = true;
+                emit_index = index;
+                has_work = false;
+            }
+        }
+
+        emit_subgroup_active(emit_active, emit_index);
+    }
+
+    if (local_escaped > 0u) atomicAdd(wg_stats[0], local_escaped);
+    if (local_escaped_late > 0u) atomicAdd(wg_stats[1], local_escaped_late);
+    if (local_interior > 0u) atomicAdd(wg_stats[2], local_interior);
+    if (local_hit_max > 0u) atomicAdd(wg_stats[3], local_hit_max);
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) {
+        if (wg_stats[0] > 0u) atomicAdd(active_ctrl.escaped_count, wg_stats[0]);
+        if (wg_stats[1] > 0u) atomicAdd(active_ctrl.escaped_late_count, wg_stats[1]);
+        if (wg_stats[2] > 0u) atomicAdd(active_ctrl.interior_count, wg_stats[2]);
+        if (wg_stats[3] > 0u) atomicAdd(active_ctrl.hit_max_count, wg_stats[3]);
+    }
+}

@@ -1,0 +1,97 @@
+OpenCV copyright
+
+
+Copyright (C) 2000-2022, Intel Corporation, all rights reserved.
+Copyright (C) 2009-2011, Willow Garage Inc., all rights reserved.
+Copyright (C) 2009-2016, NVIDIA Corporation, all rights reserved.
+Copyright (C) 2010-2013, Advanced Micro Devices, Inc., all rights reserved.
+Copyright (C) 2015-2023, OpenCV Foundation, all rights reserved.
+Copyright (C) 2008-2016, Itseez Inc., all rights reserved.
+Copyright (C) 2019-2023, Xperience AI, all rights reserved.
+Copyright (C) 2019-2022, Shenzhen Institute of Artificial Intelligence and Robotics for Society, all rights reserved.
+Copyright (C) 2022-2023, Southern University of Science And Technology, all rights reserved.
+
+
+Third party copyrights are property of their respective owners.
+
+
+Vulkan-Helper
+
+
+Vendored in pc/extern/vulkan-helper/ from https://github.com/Merutilm/Vulkan-Helper (commit 4809059).
+Licensed under the MIT License; the full text is in pc/extern/vulkan-helper/LICENSE.txt.
+
+Copyright (c) 2025, Merutilm
+
+
+Dear ImGui
+
+
+Git submodule at pc/extern/imgui/ from https://github.com/ocornut/imgui.
+Licensed under the MIT License; the full text is in pc/extern/imgui/LICENSE.txt.
+
+Copyright (c) 2014-2026 Omar Cornut
+
+
+stb
+
+
+Git submodule at pc/extern/stb/ from https://github.com/nothings/stb.
+Dual-licensed under the MIT License and Public Domain; the full text is in pc/extern/stb/LICENSE.
+
+Copyright (c) 2017 Sean Barrett
+
+
+FractalShark (Approximation Transform)
+
+
+The Approximation Transform (AT) algorithm in pc/src/rff2/mrthy/ATInfo.hpp and the compute shaders
+vk_iterate*.comp is adapted from FractalShark by Matthew Renzelmann
+(https://github.com/mattsaccount364/FractalShark, licensed under GNU GPL v3.0),
+which itself builds on the Approximation Transform introduced in Imagina by Zhuoran
+(https://github.com/5E-324/Imagina, licensed under GNU AGPL v3.0).
+
+
+Post-Reference Minibrot Period Prediction (Ball Method and Nucleus Refinement)
+
+
+The clean-room implementation in pc/src/rff2/mb/MB2PeriodPredictor.hpp uses published complex-dynamics
+methods without copying any third-party source code:
+- Ball method for Mandelbrot period detection by Claude Heiland-Allen (mathr, https://mathr.co.uk/).
+- Perturbation Newton-Raphson nucleus refinement and minibrot size estimation (Robert Munafo, Mu-Ency).
+
+
+Persistent Threads and Intra-Warp Dynamic Work Refill
+
+
+The GPU persistent-thread work-fetching and intra-warp dynamic refill design in vk_iterate*.comp and
+vk_prepare_indirect.comp follows the techniques published in:
+- Timo Aila and Samuli Laine, "Understanding the Efficiency of Ray Traversal on GPUs", HPG 2009.
+- Stanley Tzeng, Anjul Patney, and John D. Owens, "Task Management for Irregular-Parallel Workloads
+  on the GPU", HPG 2010.
+
+
+Error-Free Transformations and Double-Word Arithmetic
+
+
+The 106-bit extended-exponent Double-Word arithmetic in pc/src/rff2/calc/dd_dex.hpp (used during
+CPU-side MPA table construction) and the 128-bit double-double iteration/palette arithmetic in
+pc/src/rff2/calc/iteration_types.hpp and pc/shaders/include/dd.glsl implement standard published
+error-free transformations without copying any third-party source code:
+- Donald E. Knuth, "The Art of Computer Programming, Volume 2: Seminumerical Algorithms" (TwoSum).
+- Theodorus J. Dekker, "A Floating-Point Technique for Extending the Available Precision",
+  Numerische Mathematik 18, 1971.
+- Mioara Joldes, Jean-Michel Muller, and Valentina Popescu, "Tight and Rigorous Error Bounds for
+  Basic Building Blocks of Double-Word Arithmetic", ACM Trans. Math. Softw. 44(2), 2017.
+
+
+Fast Truncated Power Series Composition and Multiplication
+
+
+The truncated power-series multiplication and composition routines in pc/src/rff2/calc/series_compose.hpp
+used for parallel jet merging and hierarchical Return-Map promotion implement standard published algorithms
+without copying any third-party source code:
+- Anatoly Karatsuba and Yuri Ofman, "Multiplication of Many-Digital Numbers by Automatic Computers",
+  Doklady Akad. Nauk SSSR 145, 1962.
+- Richard P. Brent and H. T. Kung, "Fast Algorithms for Manipulating Formal Power Series",
+  Journal of the ACM 25(4), 1978.

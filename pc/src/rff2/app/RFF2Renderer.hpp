@@ -1,0 +1,393 @@
+//
+// Created by Merutilm on 2025-09-05.
+// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-27, 2026-11-30
+//
+
+#pragma once
+#include "../calc/iteration_types.hpp"
+#include "../data/GraphicsMatrixBuffer.h"
+#include "../util/RendererUtils.hpp"
+#include "../vulkan/CPCBoxBlur.hpp"
+#include "../vulkan/CPCIterate.hpp"
+#include "../vulkan/CPCPrepareIndirect.hpp"
+#include "../vulkan/RenderGraph0.hpp"
+#include "../vulkan/RenderGraph1.hpp"
+#include "../vulkan/RenderGraph3.hpp"
+#include "../vulkan/RenderGraph4.hpp"
+#include "../vulkan/RenderGraph5.hpp"
+#include "../vulkan/RenderGraphDownsampleForBlur.hpp"
+#include "../vulkan/RenderGraphPresentPrepareImgui.hpp"
+#include "ZoomAnimationInfo.hpp"
+#include "vulkan-helper/engine/executor/RenderPassFullscreenRecorder.hpp"
+#include "vulkan-helper/engine/internal/RendererImGui.hpp"
+#include "vulkan-helper/util/BarrierUtils.hpp"
+#include "vulkan-helper/util/RenderContextUtils.hpp"
+
+namespace merutilm::rff2 {
+    struct RFF2Renderer final : public vkh::RendererImGui {
+
+
+        const Settings &settings;
+        const ZoomAnimationInfo &zoomAnimationInfo;
+
+#ifdef USE_EXPERIMENTAL_3D
+        vkh::RenderContext *rc1 = nullptr;
+        RenderGraph1 *rg1 = nullptr;
+#endif
+
+        vkh::RenderContext *rc0 = nullptr;
+        vkh::RenderContext *rcDownsample = nullptr;
+        vkh::RenderContext *rc3 = nullptr;
+        vkh::RenderContext *rc4 = nullptr;
+        vkh::RenderContext *rc5 = nullptr;
+        vkh::RenderContext *rcPresent = nullptr;
+
+        RenderGraph0 *rg0 = nullptr;
+        RenderGraphDownsampleForBlur *rccDownsample = nullptr;
+        RenderGraph3 *rg3 = nullptr;
+        RenderGraph4 *rg4 = nullptr;
+        RenderGraph5 *rg5 = nullptr;
+        RenderGraphPresentPrepareImgui *rccPresentPrepare = nullptr;
+
+        CPCIterate<float> *computeIterateFloat = nullptr;
+        CPCIterate<fex> *computeIterateFex = nullptr;
+        CPCIterate<double> *computeIterateDouble = nullptr;
+        CPCIterate<dex> *computeIterateDex = nullptr;
+        CPCPrepareIndirect *computePrepareIndirect = nullptr;
+        CPCBoxBlur *computeBoxBlur = nullptr;
+
+
+        std::unique_ptr<SharedDescriptorStorage> descriptorStorage = nullptr;
+        std::unique_ptr<GraphicsMatrixBuffer<itt::IterDD>> visibleIterationBufferData = nullptr;
+
+        bool updateStagingBuffer = false;
+        bool forceFractalRender = false;
+        bool renderFractalThisFrame = true;
+        double lastFractalRenderTime = -1.0;
+        uint32_t pendingFractalSyncFrames = 0;
+        std::vector<uint8_t> fractalFrameInitialized = {};
+
+        void resetFractalFrameCache() {
+            std::fill(fractalFrameInitialized.begin(), fractalFrameInitialized.end(), 0);
+            lastFractalRenderTime = -1.0;
+            pendingFractalSyncFrames = 0;
+        }
+
+        // Decouples heavy fractal shader cadence from the >=60 FPS UI/status-bar loop.
+        void beginFrame(const double now) {
+            const uint32_t maxFrames = static_cast<uint32_t>(fractalFrameInitialized.size());
+            const bool uninitialized = frameIndex >= maxFrames || fractalFrameInitialized[frameIndex] == 0;
+            const float fps = settings.render.display.fps;
+
+            if (forceFractalRender || uninitialized) {
+                renderFractalThisFrame = true;
+                forceFractalRender = false;
+                if (fps > 0.0f) {
+                    lastFractalRenderTime = now;
+                }
+                return;
+            }
+            if (fps <= 0.0f) {
+                renderFractalThisFrame = false;
+                pendingFractalSyncFrames = 0;
+                return;
+            }
+            if (fps >= Constants::Render::MIN_UI_FPS) {
+                renderFractalThisFrame = true;
+                lastFractalRenderTime = now;
+                pendingFractalSyncFrames = 0;
+                return;
+            }
+            if (pendingFractalSyncFrames > 0) {
+                renderFractalThisFrame = true;
+                --pendingFractalSyncFrames;
+                return;
+            }
+            if (lastFractalRenderTime < 0.0 || (now - lastFractalRenderTime) >= (1.0 / static_cast<double>(fps))) {
+                renderFractalThisFrame = true;
+                lastFractalRenderTime = now;
+                pendingFractalSyncFrames = maxFrames > 1 ? maxFrames - 1 : 0;
+                return;
+            }
+            renderFractalThisFrame = false;
+        }
+
+        [[nodiscard]] bool willRenderFractalFrame() const { return renderFractalThisFrame; }
+
+        template<typename F>
+            requires std::is_invocable_v<F>
+        explicit RFF2Renderer(vkh::Engine &engine, vkh::WindowContext &wc, Settings &settings,
+                             ZoomAnimationInfo &zoomAnimationInfo, F &&renderFunc) :
+            RendererImGui(engine, wc, std::forward<F>(renderFunc)), settings(settings),
+            zoomAnimationInfo(zoomAnimationInfo) {
+            RFF2Renderer::init();
+        }
+
+        ~RFF2Renderer() override { RFF2Renderer::cleanup(); }
+
+        RFF2Renderer(const RFF2Renderer &) = delete;
+
+        RFF2Renderer &operator=(const RFF2Renderer &) = delete;
+
+        RFF2Renderer(RFF2Renderer &&) = delete;
+
+        RFF2Renderer &operator=(RFF2Renderer &&) = delete;
+
+
+    protected:
+        void init() override {
+
+            const auto swapchainImageContextGetter = [this] {
+                const auto &swapchain = wc.getSwapchain();
+                return vkh::ImageContext::fromSwapchain(wc.core, swapchain);
+            };
+            descriptorStorage = std::make_unique<SharedDescriptorStorage>(engine, wc);
+
+            computeIterateFloat = vkh::ComputePipelineConfigurator::createComputePipeline<CPCIterate<float>>(configurators, engine, wc);
+            computeIterateFex = vkh::ComputePipelineConfigurator::createComputePipeline<CPCIterate<fex>>(configurators, engine, wc);
+            computeIterateDouble = vkh::ComputePipelineConfigurator::createComputePipeline<CPCIterate<double>>(configurators, engine, wc);
+            computeIterateDex = vkh::ComputePipelineConfigurator::createComputePipeline<CPCIterate<dex>>(configurators, engine, wc);
+            computePrepareIndirect = vkh::ComputePipelineConfigurator::createComputePipeline<CPCPrepareIndirect>(configurators, engine, wc);
+            computeBoxBlur = vkh::ComputePipelineConfigurator::createComputePipeline<CPCBoxBlur>(configurators, engine, wc);
+            rc0 = vkh::RenderContextUtils::attachRenderContext<RenderGraph0>(
+                    &rg0, configurators, engine, wc,
+                    [this] {
+                        return RendererUtils::getInternalImageExtent(wc.getSwapchain().getSwapchainExtent(),
+                                                                     settings.render.display.clarityMultiplier);
+                    },
+                    swapchainImageContextGetter);
+#ifdef USE_EXPERIMENTAL_3D
+            rc1 = vkh::RenderContextUtils::attachRenderContext<RenderGraph1>(
+                    &rg1, configurators, engine, wc,
+                    [this] {
+                        return RendererUtils::getInternalImageExtent(wc.getSwapchain().getSwapchainExtent(),
+                                                                     settings.render.display.clarityMultiplier);
+                    },
+                    swapchainImageContextGetter);
+#endif
+            rcDownsample = vkh::RenderContextUtils::attachRenderContext<RenderGraphDownsampleForBlur>(
+                    &rccDownsample, configurators, engine, wc,
+                    [this] {
+                        return RendererUtils::getBlurredImageExtent(wc.getSwapchain().getSwapchainExtent(),
+                                                                    settings.render.display.clarityMultiplier);
+                    },
+                    swapchainImageContextGetter);
+            rc3 = vkh::RenderContextUtils::attachRenderContext<RenderGraph3>(
+                    &rg3, configurators, engine, wc,
+                    [this] {
+                        return RendererUtils::getInternalImageExtent(wc.getSwapchain().getSwapchainExtent(),
+                                                                     settings.render.display.clarityMultiplier);
+                    },
+                    swapchainImageContextGetter);
+            rc4 = vkh::RenderContextUtils::attachRenderContext<RenderGraph4>(
+                    &rg4, configurators, engine, wc,
+                    [this] {
+                        return RendererUtils::getInternalImageExtent(wc.getSwapchain().getSwapchainExtent(),
+                                                                     settings.render.display.clarityMultiplier);
+                    },
+                    swapchainImageContextGetter);
+            rc5 = vkh::RenderContextUtils::attachRenderContext<RenderGraph5>(
+                    &rg5, configurators, engine, wc,
+                    [this] {
+                        return RendererUtils::getInternalImageExtent(wc.getSwapchain().getSwapchainExtent(),
+                                                                     settings.render.display.clarityMultiplier);
+                    },
+                    swapchainImageContextGetter);
+            rcPresent = vkh::RenderContextUtils::attachRenderContext<RenderGraphPresentPrepareImgui>(
+                    &rccPresentPrepare, configurators, engine, wc,
+                    [this] { return wc.getSwapchain().getSwapchainExtent(); }, swapchainImageContextGetter);
+
+            fractalFrameInitialized.assign(wc.core.getPhysicalDeviceLoader().getMaxFramesInFlight(), 0);
+            finishPipelineInitialization();
+        }
+
+
+        void beforeCmdRender() override {
+            RendererImGui::beforeCmdRender();
+            if (!renderFractalThisFrame) {
+                return;
+            }
+            const auto mouseAdditionalZoom = static_cast<float>(std::pow(10.0, -zoomAnimationInfo.targetLogZoomOffset));
+            const auto mouseOffset = (zoomAnimationInfo.targetMouseZoomOffset - glm::vec2{0.5, 0.5}) + zoomAnimationInfo.targetMouseDragOffset;
+
+            descriptorStorage->time->setToCurrentTime(frameIndex);
+            descriptorStorage->surface->set(settings.shader.surface, mouseAdditionalZoom, mouseOffset, frameIndex);
+
+            computeBoxBlur->setBlurInfo(CPCBoxBlur::DESC_INDEX_BLUR_TARGET_FOG,
+                                        std::min(1.0f, settings.shader.fog.radius * mouseAdditionalZoom), frameIndex);
+            computeBoxBlur->setBlurInfo(CPCBoxBlur::DESC_INDEX_BLUR_TARGET_BLOOM,
+                                        std::min(1.0f, settings.shader.bloom.radius * mouseAdditionalZoom), frameIndex);
+        }
+
+
+        void cmdRender(const uint32_t swapchainImageIndex) override {
+
+            const auto &commandBuffer = wc.getCommandBufferGroup().getCommandBuffer(frameIndex);
+            const auto mfg = [this](const uint32_t index) {
+                return wc.getSharedImageContext().getImageContextMF(index)[frameIndex].image;
+            };
+
+            // Skip high-resolution fractal shader passes when throttled/paused while still presenting cached frame and UI.
+            if (renderFractalThisFrame) {
+                if (updateStagingBuffer) {
+                    updateStagingBuffer = false;
+
+                    descriptorStorage->iteration->cmdRefreshIterations(commandBuffer,
+                                                                       visibleIterationBufferData->getContext());
+                    auto &ctx = descriptorStorage->iteration->getResultIterationBuffer();
+                    vkh::BarrierUtils::cmdBufferMemoryBarrier(
+                            commandBuffer.getCommandBufferHandle(), VK_ACCESS_TRANSFER_WRITE_BIT,
+                            VK_ACCESS_SHADER_READ_BIT, ctx.buffer, 0, ctx.bufferSize, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                }
+
+
+                // [BARRIER] Safe-copy iteration buffer
+
+#ifdef USE_EXPERIMENTAL_3D
+                if (settings.shader.fractal3D.use) {
+                    vkh::RenderPassFullscreenRecorder::cmdFullscreenInternalRenderPass(wc, *rc1, frameIndex);
+                } else {
+                    vkh::RenderPassFullscreenRecorder::cmdFullscreenInternalRenderPass(wc, *rc0, frameIndex);
+                }
+#else
+                vkh::RenderPassFullscreenRecorder::cmdFullscreenInternalRenderPass(wc, *rc0, frameIndex);
+#endif
+
+                // [IN] EXTERNAL
+                // [SUBPASS OUT] PRIMARY (color)
+
+                vkh::BarrierUtils::cmdSynchronizeImageWriteToRead(
+                        commandBuffer.getCommandBufferHandle(),
+                        mfg(SharedImageContextIndices::MF_MAIN_RENDER_IMAGE_PRIMARY),
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                // [BARRIER] PRIMARY
+
+                rccDownsample->descIndexer = RenderGraphDownsampleForBlur::DescIndexer::FOG;
+                vkh::RenderPassFullscreenRecorder::cmdFullscreenInternalRenderPass(wc, *rcDownsample, frameIndex);
+
+                // [IN] PRIMARY
+                // [OUT] DOWNSAMPLED_PRIMARY
+
+                vkh::BarrierUtils::cmdSynchronizeImageWriteToRead(
+                        commandBuffer.getCommandBufferHandle(),
+                        mfg(SharedImageContextIndices::MF_MAIN_RENDER_DOWNSAMPLED_IMAGE_PRIMARY),
+                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+                // [BARRIER] DOWNSAMPLED_PRIMARY
+
+                computeBoxBlur->cmdGaussianBlur(frameIndex, CPCBoxBlur::DESC_INDEX_BLUR_TARGET_FOG);
+
+                // [IN] DOWNSAMPLED_PRIMARY
+                // [OUT] DOWNSAMPLED_SECONDARY
+
+                vkh::BarrierUtils::cmdSynchronizeImageWriteToRead(
+                        commandBuffer.getCommandBufferHandle(),
+                        mfg(SharedImageContextIndices::MF_MAIN_RENDER_IMAGE_PRIMARY),
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                vkh::BarrierUtils::cmdImageMemoryBarrier(
+                        commandBuffer.getCommandBufferHandle(),
+                        mfg(SharedImageContextIndices::MF_MAIN_RENDER_DOWNSAMPLED_IMAGE_SECONDARY),
+                        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                // [BARRIER] PRIMARY
+                // [BARRIER] DOWNSAMPLED_SECONDARY
+
+                vkh::RenderPassFullscreenRecorder::cmdFullscreenInternalRenderPass(wc, *rc3, frameIndex);
+
+                // [IN] PRIMARY
+                // [IN] DOWNSAMPLED_SECONDARY
+                // [PRESERVED SUBPASS OUT] SECONDARY
+                // [SUBPASS IN] SECONDARY
+                // [OUT] PRIMARY (Threshold Masked)
+
+                vkh::BarrierUtils::cmdSynchronizeImageWriteToRead(
+                        commandBuffer.getCommandBufferHandle(),
+                        mfg(SharedImageContextIndices::MF_MAIN_RENDER_IMAGE_PRIMARY),
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+
+                // [BARRIER] PRIMARY
+
+                rccDownsample->descIndexer = RenderGraphDownsampleForBlur::DescIndexer::BLOOM;
+                vkh::RenderPassFullscreenRecorder::cmdFullscreenInternalRenderPass(wc, *rcDownsample, frameIndex);
+                // [IN] PRIMARY
+                // [OUT] DOWNSAMPLED_PRIMARY
+
+                vkh::BarrierUtils::cmdSynchronizeImageWriteToRead(
+                        commandBuffer.getCommandBufferHandle(),
+                        mfg(SharedImageContextIndices::MF_MAIN_RENDER_DOWNSAMPLED_IMAGE_PRIMARY),
+                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                // [BARRIER] DOWNSAMPLED_PRIMARY
+
+                computeBoxBlur->cmdGaussianBlur(frameIndex, CPCBoxBlur::DESC_INDEX_BLUR_TARGET_BLOOM);
+
+                // [IN] DOWNSAMPLED_PRIMARY
+                // [OUT] DOWNSAMPLED_SECONDARY
+
+                vkh::BarrierUtils::cmdSynchronizeImageWriteToRead(
+                        commandBuffer.getCommandBufferHandle(),
+                        mfg(SharedImageContextIndices::MF_MAIN_RENDER_IMAGE_SECONDARY),
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                vkh::BarrierUtils::cmdImageMemoryBarrier(
+                        commandBuffer.getCommandBufferHandle(),
+                        mfg(SharedImageContextIndices::MF_MAIN_RENDER_DOWNSAMPLED_IMAGE_SECONDARY),
+                        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+
+                // [BARRIER] SECONDARY
+                // [BARRIER] DOWNSAMPLED_SECONDARY
+
+
+                vkh::RenderPassFullscreenRecorder::cmdFullscreenInternalRenderPass(wc, *rc4, frameIndex);
+
+                // [IN] SECONDARY
+                // [IN] DOWNSAMPLED_SECONDARY
+                // [OUT] SECONDARY
+
+                vkh::BarrierUtils::cmdSynchronizeImageWriteToRead(
+                        commandBuffer.getCommandBufferHandle(),
+                        mfg(SharedImageContextIndices::MF_MAIN_RENDER_IMAGE_SECONDARY),
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+
+                // [BARRIER] SECONDARY
+
+
+                vkh::RenderPassFullscreenRecorder::cmdFullscreenInternalRenderPass(wc, *rc5, frameIndex);
+                // [IN] SECONDARY
+                // [OUT] PRIMARY
+
+                vkh::BarrierUtils::cmdSynchronizeImageWriteToRead(
+                        commandBuffer.getCommandBufferHandle(),
+                        mfg(SharedImageContextIndices::MF_MAIN_RENDER_IMAGE_PRIMARY),
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+
+                // [BARRIER] PRIMARY
+                if (frameIndex < fractalFrameInitialized.size()) {
+                    fractalFrameInitialized[frameIndex] = 1;
+                }
+            }
+
+            vkh::RenderPassFullscreenRecorder::cmdFullscreenForSwapchainRenderPass(wc, *rcPresent, frameIndex,
+                                                                                   swapchainImageIndex);
+            // [IN] PRIMARY
+            // [OUT] EXTERNAL
+
+            vkh::BarrierUtils::cmdOverlaySwapchain(wc.getCommandBufferGroup().getCommandBuffer(frameIndex).getCommandBufferHandle(),
+                                                   wc.getSwapchain().getSwapchainImages()[swapchainImageIndex]);
+
+            RendererImGui::cmdRender(swapchainImageIndex);
+        }
+
+        void cleanup() override { visibleIterationBufferData = nullptr; }
+    };
+} // namespace merutilm::rff2

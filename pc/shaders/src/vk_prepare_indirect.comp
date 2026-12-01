@@ -1,0 +1,55 @@
+#version 450
+// Modified by Gemini 4 Neon on 2026-11-24, 2026-11-25, 2026-11-30
+
+#define DESC_BATCH_RESULT 0
+#define DESC_BATCH_RESULT_ACTIVE_LIST
+#include <desc_batch_result.glsl>
+
+layout (local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    if (active_ctrl.done != 0u) {
+        indirect_dispatch.iterate_cmd = uvec4(0u);
+        indirect_dispatch.reserved_cmd = uvec4(0u);
+        return;
+    }
+
+    // Account for the sub-batch that just finished.
+    uint prev_batch = active_ctrl.batch_size;
+    uint new_lo = active_ctrl.total_batch_iters_lo + prev_batch;
+    if (new_lo < active_ctrl.total_batch_iters_lo) {
+        active_ctrl.total_batch_iters_hi += 1u;
+    }
+    active_ctrl.total_batch_iters_lo = new_lo;
+    active_ctrl.subbatches_run += 1u;
+
+    uint out_count = active_ctrl.out_count;
+    if (out_count <= active_ctrl.allowed_glitch || out_count == 0u) {
+        active_ctrl.done = 1u;
+        indirect_dispatch.iterate_cmd = uvec4(0u);
+        indirect_dispatch.reserved_cmd = uvec4(0u);
+        return;
+    }
+
+    active_ctrl.parity = 1u - active_ctrl.parity;
+    active_ctrl.in_count = out_count;
+    active_ctrl.out_count = 0u;
+    active_ctrl.reserved0 = 0u;
+
+    if (active_ctrl.double_on_chain != 0u && active_ctrl.batch_size < active_ctrl.max_batch_size) {
+        active_ctrl.batch_size = min(active_ctrl.batch_size * 2u, active_ctrl.max_batch_size);
+    }
+
+    active_ctrl.mode = 1u;
+    active_ctrl.work_cursor = 0u;
+
+    uint total_groups = (out_count + 255u) / 256u;
+    indirect_dispatch.reserved_cmd = uvec4(0u);
+
+    uint iter_groups = active_ctrl.persistent_groups > 0u
+                               ? min(active_ctrl.persistent_groups, total_groups)
+                               : total_groups;
+    uint gx = min(iter_groups, 65535u);
+    uint gy = (iter_groups + gx - 1u) / gx;
+    indirect_dispatch.iterate_cmd = uvec4(gx, gy, 1u, 0u);
+}
