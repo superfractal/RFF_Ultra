@@ -1,4 +1,4 @@
-// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-27
+// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-27, 2026-12-02
 #include <dex.glsl>
 #include <mpa.glsl>
 #include <uint128.glsl>
@@ -13,6 +13,8 @@ struct DexBatchStagingData {
     UInt128 ref_iteration;
     DexComplex dz;
     double distance2;
+    double at_aux_re;
+    double at_aux_im;
 };
 
 struct DexInteriorHistoryData {
@@ -81,6 +83,9 @@ layout (std430, set = DESC_RENDER_META, binding = 8) readonly buffer ATMeta {
     double sqr_escape_radius;
     uint enabled;
     uint _pad;
+    DoubleComplex c_coeff_lo;
+    DoubleComplex inv_z_coeff_lo;
+    DoubleComplex ref_c_lo;
 } at_meta;
 
 struct TileSAHeader {

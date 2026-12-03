@@ -1,6 +1,6 @@
 //
 // Created by Merutilm on 2025-05-18.
-// Modified by Gemini 4 Neon on 2026-11-24, 2026-11-26, 2026-11-27
+// Modified by Gemini 4 Neon on 2026-11-24, 2026-11-26, 2026-11-27, 2026-12-02
 //
 
 #pragma once
@@ -100,7 +100,7 @@ namespace merutilm::rff2 {
         void uVerifyPA(const std::vector<itt::ref> &itCountLim, const std::vector<itt::ref> &tablePeriods,
                        std::vector<bool> &generationAvailable, std::vector<PAGenerator<Num>> &currentPA,
                        std::vector<itt::ref> &currentPASkips, std::vector<bool> *isPartial, PartialPA *partialPA,
-                       itt::ref iteration);
+                       std::vector<HighPrecPA<Num>> *rootMainPA, itt::ref iteration);
 
         void cVerifyPA(const std::vector<itt::ref> &itCountLim, const std::vector<itt::ref> &tablePeriods,
                        std::vector<bool> &generationAvailable, std::vector<PAGenerator<Num>> &currentPA,
@@ -153,7 +153,7 @@ namespace merutilm::rff2 {
 
         template<FnListeners::FnCreatingTable FnCreatingTable>
         void cGenerateTable(const ParallelRenderState &state, const MB2Reference<Num> &reference, Num dcMax,
-                            FnCreatingTable &&fnCreatingTable);
+                            std::vector<HighPrecPA<Num>> &rootMainPA, FnCreatingTable &&fnCreatingTable);
 
 
         void uConfigurePartialPA(const std::vector<itt::ref> &tablePeriods, const std::vector<itt::ref> &itCountLim,
@@ -161,11 +161,11 @@ namespace merutilm::rff2 {
                                  PartialPA &partialPA);
 
         void uGluePartialPA(const std::vector<itt::ref> &tablePeriod, uint32_t threadCount,
-                            std::vector<PartialPA> &partialPAs);
+                            std::vector<PartialPA> &partialPAs, std::vector<HighPrecPA<Num>> &rootMainPA);
 
         template<FnListeners::FnCreatingTable FnCreatingTable>
         void uGenerateTable(const ParallelRenderState &state, const MB2Reference<Num> &reference, Num dcMax,
-                            FnCreatingTable &&fnCreatingTable);
+                            std::vector<HighPrecPA<Num>> &rootMainPA, FnCreatingTable &&fnCreatingTable);
 #ifndef NDEBUG
         void checkZero(const ParallelRenderState &state);
 #endif
@@ -394,7 +394,7 @@ namespace merutilm::rff2 {
     void MPATable<Num>::uVerifyPA(const std::vector<itt::ref> &itCountLim, const std::vector<itt::ref> &tablePeriods,
                                   std::vector<bool> &generationAvailable, std::vector<PAGenerator<Num>> &currentPA,
                                   std::vector<itt::ref> &currentPASkips, std::vector<bool> *isPartial,
-                                  PartialPA *partialPA, itt::ref iteration) {
+                                  PartialPA *partialPA, std::vector<HighPrecPA<Num>> *rootMainPA, itt::ref iteration) {
 
         // reset current and lower level count when it reached limit
         // table period is exponential
@@ -429,6 +429,11 @@ namespace merutilm::rff2 {
 #endif
                     auto pa = getMutableMPAFromMapper(flattenIndexMapper);
                     pa[level] = currentPA[level].build();
+                    if constexpr (PAGenerator<Num>::USE_DD) {
+                        if (rootMainPA != nullptr && currentPA[level].start == 1) {
+                            (*rootMainPA)[level] = currentPA[level].buildHighPrec();
+                        }
+                    }
                 }
 
                 generationAvailable[level] = false;
@@ -652,14 +657,15 @@ namespace merutilm::rff2 {
         // iteration starts from 1, the first value is garbage
         data.buffer->flattenIndexMapper.interpret<MPAIndexMapper>()[0] = {};
 
+        std::vector<HighPrecPA<Num>> rootMainPA(tablePeriods.size());
         if (data.info.pulledMPACompressor.empty()) {
-            uGenerateTable(state, reference, dcMax, std::forward<FnCreatingTable>(fnCreatingTable));
+            uGenerateTable(state, reference, dcMax, rootMainPA, std::forward<FnCreatingTable>(fnCreatingTable));
         } else {
-            cGenerateTable(state, reference, dcMax, std::forward<FnCreatingTable>(fnCreatingTable));
+            cGenerateTable(state, reference, dcMax, rootMainPA, std::forward<FnCreatingTable>(fnCreatingTable));
         }
 
         if (!state.interruptRequested()) {
-            atInfo = ATInfo<Num>::build(reference, data, reference.dcMax);
+            atInfo = ATInfo<Num>::build(reference, data, reference.dcMax, rootMainPA);
         }
     }
 
@@ -946,7 +952,7 @@ namespace merutilm::rff2 {
     template<Number Num>
     template<FnListeners::FnCreatingTable FnCreatingTable>
     void MPATable<Num>::cGenerateTable(const ParallelRenderState &state, const MB2Reference<Num> &reference, Num dcMax,
-                                       FnCreatingTable &&fnCreatingTable) {
+                                       std::vector<HighPrecPA<Num>> &rootMainPA, FnCreatingTable &&fnCreatingTable) {
 
 
         const auto &tablePeriods = data.info.tablePeriods;
@@ -961,7 +967,7 @@ namespace merutilm::rff2 {
         std::vector<itt::ref> itCountLim;
         std::vector<bool> generationAvailable;
         std::vector<PAGenerator<Num>> currentPA(levels, PAGenerator<Num>(reference, epsilon, dcMax, 1));
-        std::vector<HighPrecPA<Num>> rootMainPA(levels);
+        rootMainPA.assign(levels, HighPrecPA<Num>{});
         std::vector<MPAIndexMapper> currentStartMapper(levels);
         std::vector<LevelRmDeriv> levelRm(levels);
         bool hasAnyRmDeriv = false;
@@ -1062,7 +1068,7 @@ namespace merutilm::rff2 {
 
     template<Number Num>
     void MPATable<Num>::uGluePartialPA(const std::vector<itt::ref> &tablePeriod, const uint32_t threadCount,
-                                       std::vector<PartialPA> &partialPAs) {
+                                       std::vector<PartialPA> &partialPAs, std::vector<HighPrecPA<Num>> &rootMainPA) {
 
         const size_t levels = tablePeriod.size();
 
@@ -1094,6 +1100,11 @@ namespace merutilm::rff2 {
                             data.buffer->mpaTable.interpret<PA<Num>>()[flattenIndex].skip != 0)
                             throw vkh::exception_invalid_state("already assigned or flatten index cannot be found");
 #endif
+                        if constexpr (PAGenerator<Num>::USE_DD) {
+                            if (preservingPA->start == 1) {
+                                rootMainPA[i] = preservingPA->buildHighPrec();
+                            }
+                        }
                         preservingPA.reset();
                         data.buffer->mpaTable.interpret<PA<Num>>()[flattenIndex] = pa;
                     }
@@ -1104,7 +1115,7 @@ namespace merutilm::rff2 {
     template<Number Num>
     template<FnListeners::FnCreatingTable FnCreatingTable>
     void MPATable<Num>::uGenerateTable(const ParallelRenderState &state, const MB2Reference<Num> &reference, Num dcMax,
-                                       FnCreatingTable &&fnCreatingTable) {
+                                       std::vector<HighPrecPA<Num>> &rootMainPA, FnCreatingTable &&fnCreatingTable) {
 
         const auto &tablePeriods = data.info.tablePeriods;
         const itt::ref longestPeriod = tablePeriods.back();
@@ -1112,6 +1123,7 @@ namespace merutilm::rff2 {
         const auto epsilonPower = data.mpaSettings.epsilonPower;
         const float epsilon = std::pow(10.f, epsilonPower);
         const uint32_t threadCount = generalSettings.threads;
+        rootMainPA.assign(levels, HighPrecPA<Num>{});
 
 
         const itt::ref itInterval = std::max(tablePeriods[0], longestPeriod / threadCount + 1);
@@ -1128,7 +1140,7 @@ namespace merutilm::rff2 {
 
             threads[i] = std::make_unique<std::jthread>([this, &reference, &state, &fnCreatingTable, dcMax, i,
                                                          itInterval, &tablePeriods, longestPeriod, epsilon, levels,
-                                                         &partialPAs, threadCount] {
+                                                         &partialPAs, &rootMainPA, threadCount] {
                 const itt::ref startIteration = itInterval * i + 1;
                 if (startIteration > longestPeriod || state.interruptRequested()) {
                     return;
@@ -1170,7 +1182,7 @@ namespace merutilm::rff2 {
                     uStepOnce(itCount, itCountLim, tablePeriods, currentPA, currentPASkips, flattenTableIndex,
                               iteration);
                     uVerifyPA(itCountLim, tablePeriods, generationAvailable, currentPA, currentPASkips, &isPartial,
-                              &partialPAs[i], iteration);
+                              &partialPAs[i], i == 0 ? &rootMainPA : nullptr, iteration);
                     uRefreshCounter(itCount, itCountLim, tablePeriods, generationAvailable, currentPA, currentPASkips,
                                     &isPartial, iteration);
                 }
@@ -1191,7 +1203,7 @@ namespace merutilm::rff2 {
         if (state.interruptRequested())
             return;
 
-        uGluePartialPA(tablePeriods, threadCount, partialPAs);
+        uGluePartialPA(tablePeriods, threadCount, partialPAs, rootMainPA);
 
 #ifndef NDEBUG
         checkZero(state);

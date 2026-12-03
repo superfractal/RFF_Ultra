@@ -1,7 +1,7 @@
 //
 // Created by Merutilm on 2026-05-13.
 // Modified by Opus 5.5 on 2026-11-22
-// Modified by Gemini 4 Neon on 2026-11-24, 2026-11-27, 2026-11-28
+// Modified by Gemini 4 Neon on 2026-11-24, 2026-11-27, 2026-11-28, 2026-12-02
 //
 
 #pragma once
@@ -9,6 +9,7 @@
 #include <cmath>
 #include <utility>
 #include "../app/FnListeners.hpp"
+#include "../calc/dd_dex.hpp"
 #include "../settings/FractalSettings.h"
 #include "MB2Perturbator.h"
 #include "MB2Reference.h"
@@ -287,8 +288,9 @@ namespace merutilm::rff2 {
             usedFpgFrontierPeriod = true;
         }
         applyAutoMaxIterationForPeriod(targetPeriod);
-        // Re-validate AT cw precision for the translated view's actual dcMax and bypassMpa state.
-        table->atInfo.updateForView(dcMax, perturbator->bypassMpa);
+        // Re-validate AT cw precision with 106-bit folded view offset for the translated view.
+        const complex_dd_dex offDD = complex_dd_dex::fromFpc(center);
+        table->atInfo.updateForView(dcMax, offDD, perturbator->bypassMpa);
         return generateSeriesApproxTerms(perturbator->dcMax, std::move(fnSeriesApprox));
     }
 

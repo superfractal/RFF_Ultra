@@ -1,6 +1,6 @@
 //
 // Created by Merutilm on 2025-05-18.
-// Modified by Gemini 4 Neon on 2026-11-24, 2026-11-27, 2026-11-28
+// Modified by Gemini 4 Neon on 2026-11-24, 2026-11-27, 2026-11-28, 2026-12-02
 //
 
 #pragma once
@@ -188,9 +188,9 @@ namespace merutilm::rff2 {
             ++refIteration;
         }
 
-        void calcInitialIteration(ReferenceView<Num> &referenceView, complex<Num> &dz, const complex<Num> &dc,
-                                  itt::ptb &iteration, itt::ref &refIteration, const itt::ptb maxIteration,
-                                  double &currDistance2) const {
+        void calcInitialIteration(ReferenceView<Num> &referenceView, complex<Num> &dz, const complex<dex> &dcPix,
+                                  const complex<Num> &dc, itt::ptb &iteration, itt::ref &refIteration,
+                                  const itt::ptb maxIteration, double &currDistance2) const {
             if (saSettings.use) {
                 applySeriesApproximation(referenceView, dz, dc, iteration, refIteration, currDistance2);
             } else {
@@ -199,7 +199,7 @@ namespace merutilm::rff2 {
                 refIteration = 0;
                 currDistance2 = 0.0;
                 if (!bypassMpa && mpaSettings.useAt && !ptbSettings.absoluteIterationMode && table.atInfo.enabled) {
-                    table.atInfo.initializePixel(dc, maxIteration, dz, iteration);
+                    table.atInfo.initializePixel(dcPix, dc, maxIteration, dz, iteration);
                     currDistance2 = static_cast<complex<double>>(dz).norm_sqr();
                 }
             }
@@ -234,7 +234,7 @@ namespace merutilm::rff2 {
             itt::ptb iteration;
             itt::ref refIteration;
             double currDistance2 = 0.0;
-            calcInitialIteration(referenceView, dz, dc0, iteration, refIteration, maxIteration, currDistance2);
+            calcInitialIteration(referenceView, dz, dc, dc0, iteration, refIteration, maxIteration, currDistance2);
             if (refIteration > 0) {
                 const complex<Num> zInit = referenceView.get() + dz;
                 if (tryRebase(referenceView, zInit, dz, refIteration, maxRefIteration)) {

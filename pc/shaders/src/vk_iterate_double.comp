@@ -1,5 +1,5 @@
 #version 450
-// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-27, 2026-11-28
+// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-27, 2026-11-28, 2026-12-02
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_vote : require
@@ -136,7 +136,8 @@ void load_and_prep_pixel(uint my_slot, uvec2 extent, uint tiles_x, bool interior
                          bool hold_on_max, inout uint local_interior, inout uint local_hit_max,
                          out uint out_index, out dvec2 out_dz, out dvec2 out_dc, out UInt128 out_iteration,
                          out UInt128 out_ref_iteration, out double out_curr_distance2, out bool out_valid,
-                         out bool out_at_run, out bool out_at_resuming, out dvec2 out_cw, out dvec2 out_w,
+                         out bool out_at_run, out bool out_at_resuming, out bool out_at_dd,
+                         out dvec2 out_cw, out dvec2 out_cw_lo, out dvec2 out_w, out dvec2 out_aux,
                          out uint64_t out_rem_at) {
     out_index = 0u;
     out_dz = dvec2(0.0);
@@ -147,9 +148,13 @@ void load_and_prep_pixel(uint my_slot, uvec2 extent, uint tiles_x, bool interior
     out_valid = false;
     out_at_run = false;
     out_at_resuming = false;
+    out_at_dd = false;
     out_cw = dvec2(0.0);
+    out_cw_lo = dvec2(0.0);
     out_w = dvec2(0.0);
+    out_aux = dvec2(0.0);
     out_rem_at = 0ul;
+    dvec2 staged_aux = dvec2(0.0);
 
     uint px = 0u;
     uint py = 0u;
@@ -181,6 +186,7 @@ void load_and_prep_pixel(uint my_slot, uvec2 extent, uint tiles_x, bool interior
         out_iteration = batch_data.staging_values[out_index].iteration;
         out_ref_iteration = batch_data.staging_values[out_index].ref_iteration;
         out_curr_distance2 = batch_data.staging_values[out_index].distance2;
+        staged_aux = dvec2(batch_data.staging_values[out_index].at_aux_re, batch_data.staging_values[out_index].at_aux_im);
     } else {
         out_index = active_ctrl.parity == 0u ? active_queue_a.indices[my_slot] : active_queue_b.indices[my_slot];
         if (batch_result_data.completed[out_index] != 0) {
@@ -192,9 +198,11 @@ void load_and_prep_pixel(uint my_slot, uvec2 extent, uint tiles_x, bool interior
         out_iteration = batch_data.staging_values[out_index].iteration;
         out_ref_iteration = batch_data.staging_values[out_index].ref_iteration;
         out_curr_distance2 = batch_data.staging_values[out_index].distance2;
+        staged_aux = dvec2(batch_data.staging_values[out_index].at_aux_re, batch_data.staging_values[out_index].at_aux_im);
     }
 
-    out_dc = dex_complex_cast(offset_conversion_dex(uvec2(px, py), extent)) + dvec2(render_meta.offset.re, render_meta.offset.im);
+    DexComplex dc_pix_dex = offset_conversion_dex(uvec2(px, py), extent);
+    out_dc = dex_complex_cast(dc_pix_dex) + dvec2(render_meta.offset.re, render_meta.offset.im);
 
     if (active_ctrl.mode == 0u && interior_enabled && u128_is_zero(out_iteration) && render_meta.log_zoom < 14.0 && !u128_is_zero(render_meta.max_ref_iteration)) {
         DoubleComplex orbitOne = render_meta.orbit[1];
@@ -252,27 +260,35 @@ void load_and_prep_pixel(uint my_slot, uvec2 extent, uint tiles_x, bool interior
     }
 
     // Approximation Transform (AT) adapted from FractalShark (https://github.com/mattsaccount364/FractalShark, GPL-3.0).
+    bool at_res_fp64 = u128_eq(out_ref_iteration, u128_max_val());
+    bool at_res_dd = u128_eq(out_ref_iteration, u128_at_dd_sentinel());
+    bool at_resuming = at_res_fp64 || at_res_dd;
     if (use_at != 0u && at_meta.enabled != 0u &&
-        ((u128_is_zero(out_iteration) && u128_is_zero(out_ref_iteration)) || u128_eq(out_ref_iteration, u128_max_val()))) {
+        ((u128_is_zero(out_iteration) && u128_is_zero(out_ref_iteration)) || at_resuming)) {
         DexComplex dc_dex = dex_complex(out_dc);
         dex_normalize(dc_dex.re);
         dex_normalize(dc_dex.im);
-        bool at_resuming = u128_eq(out_ref_iteration, u128_max_val());
         bool at_eligible = at_resuming ||
                            (u128_ge(render_meta.max_iteration, at_meta.step_length) &&
                             !dex_gt(max_dex(dc_dex), at_meta.threshold_c));
         if (at_eligible) {
-            DexComplex cw_dex = dex_complex_add(dex_complex_mul(dc_dex, at_meta.c_coeff), at_meta.ref_c);
-            dex_normalize(cw_dex.re);
-            dex_normalize(cw_dex.im);
-            bool cw_zero = (cw_dex.re.mantissa == 0.0 && cw_dex.im.mantissa == 0.0);
-            int64_t cw_exp = max(cw_dex.re.mantissa != 0.0 ? cw_dex.re.exponent : -1000000L,
-                                 cw_dex.im.mantissa != 0.0 ? cw_dex.im.exponent : -1000000L);
+            DdDexComplex dc_pix_dd = dd_dex_complex_from_dex(dc_pix_dex);
+            DdDexComplex c_coeff_dd = dd_dex_complex_from_dex_lo(at_meta.c_coeff, at_meta.c_coeff_lo);
+            DdDexComplex ref_c_dd = dd_dex_complex_from_dex_lo(at_meta.ref_c, at_meta.ref_c_lo);
+            DdDexComplex cw_dd = dd_dex_complex_add(dd_dex_complex_mul(dc_pix_dd, c_coeff_dd), ref_c_dd);
+            bool cw_zero = (cw_dd.re.hi == 0.0lf && cw_dd.im.hi == 0.0lf);
+            int64_t cw_exp = max(cw_dd.re.hi != 0.0lf ? cw_dd.re.exponent : -1000000L,
+                                 cw_dd.im.hi != 0.0lf ? cw_dd.im.exponent : -1000000L);
             if (at_resuming || cw_zero || (cw_exp >= -450L && cw_exp <= 200L)) {
+                dvec2 cwr_dd = dd_dex_to_dd(cw_dd.re);
+                dvec2 cwi_dd = dd_dex_to_dd(cw_dd.im);
                 out_at_run = true;
                 out_at_resuming = at_resuming;
-                out_cw = dex_complex_cast(cw_dex);
+                out_at_dd = at_res_dd;
+                out_cw = dvec2(cwr_dd.x, cwi_dd.x);
+                out_cw_lo = dvec2(cwr_dd.y, cwi_dd.y);
                 out_w = at_resuming ? out_dz : dvec2(0.0);
+                out_aux = at_resuming ? staged_aux : dvec2(0.0);
                 out_rem_at = u128_div_u128_sat64(u128_sub(render_meta.max_iteration, out_iteration), at_meta.step_length);
             }
         }
@@ -282,22 +298,40 @@ void load_and_prep_pixel(uint my_slot, uvec2 extent, uint tiles_x, bool interior
 }
 
 // Apply hoisted AT step count, stage/complete interior pixels, or convert back to perturbation dz.
-void finalize_at_pixel(uint idx, dvec2 w, uint at_steps, bool at_exited, bool at_resuming, uint64_t rem_at,
-                       bool hold_on_max, inout uint local_hit_max,
+void finalize_at_pixel(uint idx, dvec2 w, dvec2 aux, bool at_is_dd, bool at_promoted, uint at_steps, bool at_exited,
+                       bool at_resuming, uint64_t rem_at, bool hold_on_max, inout uint local_hit_max,
                        inout UInt128 iter, inout UInt128 ref_iter, inout dvec2 dz_val, inout double dist2,
                        out uint batch_iter, out bool emit_act, out uint emit_idx, inout bool valid) {
     batch_iter = 0u;
     emit_act = false;
     emit_idx = 0u;
+    if (at_promoted) {
+        UInt128 approx_iter = u128_add(iter, u128_mul_u32_u128_sat(at_steps, at_meta.step_length));
+        iteration_settings.iterations[idx] = u128_to_dd(approx_iter);
+        batch_data.staging_values[idx].dzr = 0.0;
+        batch_data.staging_values[idx].dzi = 0.0;
+        batch_data.staging_values[idx].ref_iteration = u128_at_dd_sentinel();
+        batch_data.staging_values[idx].iteration = u128_zero();
+        batch_data.staging_values[idx].distance2 = 0.0;
+        batch_data.staging_values[idx].at_aux_re = 0.0;
+        batch_data.staging_values[idx].at_aux_im = 0.0;
+        emit_act = true;
+        emit_idx = idx;
+        valid = false;
+        return;
+    }
     iter = u128_add(iter, u128_mul_u32_u128_sat(at_steps, at_meta.step_length));
     rem_at -= uint64_t(at_steps);
+    UInt128 stage_sentinel = at_is_dd ? u128_at_dd_sentinel() : u128_max_val();
     if (!at_exited && rem_at > 0ul) {
         iteration_settings.iterations[idx] = u128_to_dd(iter);
         batch_data.staging_values[idx].dzr = w.x;
         batch_data.staging_values[idx].dzi = w.y;
-        batch_data.staging_values[idx].ref_iteration = u128_max_val();
+        batch_data.staging_values[idx].ref_iteration = stage_sentinel;
         batch_data.staging_values[idx].iteration = iter;
         batch_data.staging_values[idx].distance2 = 0.0;
+        batch_data.staging_values[idx].at_aux_re = aux.x;
+        batch_data.staging_values[idx].at_aux_im = aux.y;
         emit_act = true;
         emit_idx = idx;
         valid = false;
@@ -306,9 +340,11 @@ void finalize_at_pixel(uint idx, dvec2 w, uint at_steps, bool at_exited, bool at
         if (hold_on_max) {
             batch_data.staging_values[idx].dzr = w.x;
             batch_data.staging_values[idx].dzi = w.y;
-            batch_data.staging_values[idx].ref_iteration = u128_max_val();
+            batch_data.staging_values[idx].ref_iteration = stage_sentinel;
             batch_data.staging_values[idx].iteration = iter;
             batch_data.staging_values[idx].distance2 = 0.0;
+            batch_data.staging_values[idx].at_aux_re = aux.x;
+            batch_data.staging_values[idx].at_aux_im = aux.y;
             batch_result_data.completed[idx] = 2u;
         } else {
             batch_data.staging_values[idx].iteration = u128_from_u64(1ul);
@@ -319,12 +355,12 @@ void finalize_at_pixel(uint idx, dvec2 w, uint at_steps, bool at_exited, bool at
     } else {
         ref_iter = u128_zero();
         if (at_steps > 0u || at_resuming) {
-            DexComplex w_dex = dex_complex(w);
-            dex_normalize(w_dex.re);
-            dex_normalize(w_dex.im);
-            DexComplex dz_dex = dex_complex_mul(w_dex, at_meta.inv_z_coeff);
-            dex_normalize(dz_dex.re);
-            dex_normalize(dz_dex.im);
+            dvec2 wr_dd = at_is_dd ? dvec2(w.x, aux.x) : dvec2(w.x, 0.0lf);
+            dvec2 wi_dd = at_is_dd ? dvec2(w.y, aux.y) : dvec2(w.y, 0.0lf);
+            DdDexComplex w_dd = DdDexComplex(dd_dex_from_dd(wr_dd), dd_dex_from_dd(wi_dd));
+            DdDexComplex inv_z_dd = dd_dex_complex_from_dex_lo(at_meta.inv_z_coeff, at_meta.inv_z_coeff_lo);
+            DdDexComplex dz_dd = dd_dex_complex_mul(w_dd, inv_z_dd);
+            DexComplex dz_dex = DexComplex(dd_dex_to_dex(dz_dd.re), dd_dex_to_dex(dz_dd.im));
             dz_val = dex_complex_cast(dz_dex);
             dist2 = norm2_double(dz_val);
             batch_iter = (at_steps + 15u) / 16u;
@@ -372,10 +408,12 @@ void main() {
     uint local_hit_max = 0u;
     double bailout2 = render_meta.bailout * render_meta.bailout;
     bool at_active = (use_at != 0u && at_meta.enabled != 0u);
-    bool dual_at = (at_active && !tile_sa_enabled && total_work >= 8192u);
+    bool dual_at = (at_active && !tile_sa_enabled && active_ctrl.mode == 0u && total_work >= 8192u);
     double at_sqr_esc = at_active ? at_meta.sqr_escape_radius : 0.0;
-    double at_safe_cw_bound = at_active ? (0.99 * (at_sqr_esc - sqrt(at_sqr_esc))) : 0.0;
-    uint64_t at_budget64 = uint64_t(batch_size) * 16ul;
+    double at_unroll_esc_fp64 = at_active ? min(at_sqr_esc, AT_FP32_DERIV_MAX_W2) : 0.0;
+    double at_safe_cw_fp64 = at_active ? (0.99 * (at_unroll_esc_fp64 - sqrt(at_unroll_esc_fp64))) : 0.0;
+    double at_safe_cw_dd = at_active ? (0.99 * (at_sqr_esc - sqrt(at_sqr_esc))) : 0.0;
+    uint64_t at_budget64 = (active_ctrl.mode == 0u) ? max(uint64_t(batch_size) * 16ul, 8192ul) : (uint64_t(batch_size) * 16ul);
 
     const uint REFILL_QUANTUM = 64u;
     uint subgroup_active = subgroupBallotBitCount(subgroupBallot(true));
@@ -445,8 +483,10 @@ void main() {
                 bool valid0 = false, valid1 = false;
                 bool at_run0 = false, at_run1 = false;
                 bool at_res0 = false, at_res1 = false;
-                dvec2 cw0 = dvec2(0.0), cw1 = dvec2(0.0);
+                bool at_dd0 = false;
+                dvec2 cw0 = dvec2(0.0), cw_lo0 = dvec2(0.0), cw1 = dvec2(0.0);
                 dvec2 w0 = dvec2(0.0), w1 = dvec2(0.0);
+                dvec2 aux0 = dvec2(0.0);
                 uint64_t rem0 = 0ul, rem1 = 0ul;
 
                 uint n_fetch = dual_at ? 2u : 1u;
@@ -454,20 +494,23 @@ void main() {
                     uint my_slot = base_slot + lane_rank + (p == 0u ? 0u : need_count);
                     if (my_slot < total_work) {
                         uint l_idx;
-                        dvec2 l_dz, l_dc, l_cw, l_w;
+                        dvec2 l_dz, l_dc, l_cw, l_cw_lo, l_w, l_aux;
                         UInt128 l_iter, l_ref;
                         uint64_t l_rem;
                         double l_d2;
-                        bool l_val, l_at, l_res;
+                        bool l_val, l_at, l_res, l_dd;
                         load_and_prep_pixel(my_slot, extent, tiles_x, interior_enabled, tile_sa_enabled,
                                             hold_on_max, local_interior, local_hit_max,
-                                            l_idx, l_dz, l_dc, l_iter, l_ref, l_d2, l_val, l_at, l_res, l_cw, l_w, l_rem);
+                                            l_idx, l_dz, l_dc, l_iter, l_ref, l_d2, l_val, l_at, l_res, l_dd,
+                                            l_cw, l_cw_lo, l_w, l_aux, l_rem);
                         if (p == 0u) {
                             idx0 = l_idx; dz0 = l_dz; dc0 = l_dc; iter0 = l_iter; ref_iter0 = l_ref; dist2_0 = l_d2;
-                            valid0 = l_val; at_run0 = l_at; at_res0 = l_res; cw0 = l_cw; w0 = l_w; rem0 = l_rem;
+                            valid0 = l_val; at_run0 = l_at; at_res0 = l_res; at_dd0 = l_dd;
+                            cw0 = l_cw; cw_lo0 = l_cw_lo; w0 = l_w; aux0 = l_aux; rem0 = l_rem;
                         } else {
                             idx1 = l_idx; dz1 = l_dz; dc1 = l_dc; iter1 = l_iter; ref_iter1 = l_ref; dist2_1 = l_d2;
-                            valid1 = l_val; at_run1 = l_at; at_res1 = l_res; cw1 = l_cw; w1 = l_w; rem1 = l_rem;
+                            valid1 = l_val; at_run1 = l_at; at_res1 = l_res;
+                            cw1 = l_cw; w1 = l_w; rem1 = l_rem;
                         }
                     }
                 }
@@ -477,32 +520,49 @@ void main() {
                     uint lim1 = (dual_at && valid1 && at_run1) ? uint(min(min(at_budget64, rem1), uint64_t(0x7fffffffu))) : 0u;
                     uint steps0 = 0u, steps1 = 0u;
                     bool hit_esc0 = false, hit_esc1 = false;
+                    bool prom0 = false, prom1 = false;
                     bool exited0 = false, exited1 = false;
+                    vec2 d0 = vec2(float(aux0.x), float(aux0.y));
+                    vec2 d1 = vec2(0.0);
 
                     if (dual_at && valid0 && at_run0 && valid1 && at_run1) {
-                        at_run_dual_core_fp64(w0, cw0, lim0, steps0, hit_esc0,
-                                              w1, cw1, lim1, steps1, hit_esc1,
-                                              at_sqr_esc, at_safe_cw_bound);
+                        at_run_dual_core_fp64(w0, d0, cw0, lim0, steps0, hit_esc0, prom0,
+                                              w1, d1, cw1, lim1, steps1, hit_esc1, prom1,
+                                              at_unroll_esc_fp64, at_safe_cw_fp64);
                     }
 
-                    uint tail_mask = ((valid0 && at_run0 && (hit_esc0 || steps0 < lim0)) ? 1u : 0u) |
-                                     ((dual_at && valid1 && at_run1 && (hit_esc1 || steps1 < lim1)) ? 2u : 0u);
+                    uint tail_mask = ((valid0 && at_run0 && !at_dd0 && !prom0 && (hit_esc0 || steps0 < lim0)) ? 1u : 0u) |
+                                     ((dual_at && valid1 && at_run1 && !prom1 && (hit_esc1 || steps1 < lim1)) ? 2u : 0u);
                     while (tail_mask != 0u) {
                         bool do1 = (tail_mask & 1u) == 0u;
                         dvec2 wt = do1 ? w1 : w0;
+                        vec2 dt = do1 ? d1 : d0;
                         dvec2 cwt = do1 ? cw1 : cw0;
                         uint limt = do1 ? lim1 : lim0;
                         uint stepst = do1 ? steps1 : steps0;
                         bool skipt = do1 ? hit_esc1 : hit_esc0;
                         bool exitt = false;
-                        at_run_single_fp64(wt, cwt, limt, at_sqr_esc, at_safe_cw_bound, skipt, stepst, exitt);
+                        bool promt = false;
+                        at_run_single_fp64(wt, dt, cwt, limt, at_sqr_esc, at_unroll_esc_fp64, at_safe_cw_fp64,
+                                           skipt, stepst, exitt, promt);
                         if (do1) {
-                            w1 = wt; steps1 = stepst; exited1 = exitt;
+                            w1 = wt; d1 = dt; steps1 = stepst; exited1 = exitt; prom1 = promt;
                             tail_mask &= ~2u;
                         } else {
-                            w0 = wt; steps0 = stepst; exited0 = exitt;
+                            w0 = wt; d0 = dt; steps0 = stepst; exited0 = exitt; prom0 = promt;
                             tail_mask &= ~1u;
                         }
+                    }
+
+                    // Stage-2 106-bit DD uses bounded sub-batch budgets so indirect active-queue compaction trims short DD orbits.
+                    if (active_ctrl.mode != 0u && valid0 && at_run0 && at_dd0) {
+                        uint dd_lim0 = uint(min(clamp(uint64_t(batch_size) * 2ul, 128ul, 512ul), rem0));
+                        dvec2 wr = dvec2(w0.x, aux0.x);
+                        dvec2 wi = dvec2(w0.y, aux0.y);
+                        at_run_single_dd(wr, wi, dvec2(cw0.x, cw_lo0.x), dvec2(cw0.y, cw_lo0.y), dd_lim0, at_sqr_esc,
+                                         at_safe_cw_dd, steps0, exited0);
+                        w0 = dvec2(wr.x, wi.x);
+                        aux0 = dvec2(wr.y, wi.y);
                     }
 
                     uint fin_mask = ((valid0 && at_run0) ? 1u : 0u) | ((dual_at && valid1 && at_run1) ? 2u : 0u);
@@ -510,6 +570,10 @@ void main() {
                         bool do1 = (fin_mask & 1u) == 0u;
                         uint f_idx = do1 ? idx1 : idx0;
                         dvec2 f_w = do1 ? w1 : w0;
+                        dvec2 f_aux = do1 ? dvec2(double(d1.x), double(d1.y))
+                                          : (at_dd0 ? aux0 : dvec2(double(d0.x), double(d0.y)));
+                        bool f_dd = do1 ? false : at_dd0;
+                        bool f_prom = do1 ? prom1 : prom0;
                         uint f_steps = do1 ? steps1 : steps0;
                         bool f_exit = do1 ? exited1 : exited0;
                         bool f_res = do1 ? at_res1 : at_res0;
@@ -522,7 +586,7 @@ void main() {
                         uint f_bi;
                         bool f_ea;
                         uint f_ei;
-                        finalize_at_pixel(f_idx, f_w, f_steps, f_exit, f_res, f_rem,
+                        finalize_at_pixel(f_idx, f_w, f_aux, f_dd, f_prom, f_steps, f_exit, f_res, f_rem,
                                           hold_on_max, local_hit_max,
                                           f_iter, f_ref, f_dz, f_d2, f_bi, f_ea, f_ei, f_val);
                         if (do1) {

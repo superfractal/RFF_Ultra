@@ -1,5 +1,5 @@
 #version 450
-// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-27, 2026-11-28
+// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-27, 2026-11-28, 2026-12-02
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_vote : require
@@ -254,7 +254,8 @@ void load_and_prep_pixel(uint my_slot, uvec2 extent, uint tiles_x, bool interior
     // Approximation Transform (AT) adapted from FractalShark (https://github.com/mattsaccount364/FractalShark, GPL-3.0).
     if (use_at != 0u && at_meta.enabled != 0u &&
         ((u128_is_zero(out_iteration) && u128_is_zero(out_ref_iteration)) || u128_eq(out_ref_iteration, u128_max_val()))) {
-        FexComplex dc_fex = fex_complex_add(offset_conversion(uvec2(px, py), extent), render_meta.offset);
+        FexComplex dc_pix_fex = offset_conversion(uvec2(px, py), extent);
+        FexComplex dc_fex = fex_complex_add(dc_pix_fex, render_meta.offset);
         fex_normalize(dc_fex.re);
         fex_normalize(dc_fex.im);
         bool at_resuming = u128_eq(out_ref_iteration, u128_max_val());
@@ -262,7 +263,9 @@ void load_and_prep_pixel(uint my_slot, uvec2 extent, uint tiles_x, bool interior
                            (u128_ge(render_meta.max_iteration, at_meta.step_length) &&
                             !fex_gt(max(dc_fex), at_meta.threshold_c));
         if (at_eligible) {
-            FexComplex cw_fex = fex_complex_add(fex_complex_mul(dc_fex, at_meta.c_coeff), at_meta.ref_c);
+            fex_normalize(dc_pix_fex.re);
+            fex_normalize(dc_pix_fex.im);
+            FexComplex cw_fex = fex_complex_add(fex_complex_mul(dc_pix_fex, at_meta.c_coeff), at_meta.ref_c);
             fex_normalize(cw_fex.re);
             fex_normalize(cw_fex.im);
             bool cw_zero = (cw_fex.re.mantissa == 0.0 && cw_fex.im.mantissa == 0.0);

@@ -1,6 +1,6 @@
 //
 // Created by Merutilm on 11/8/26.
-// Modified by Gemini 4 Neon on 2026-11-26, 2026-11-27, 2026-11-28
+// Modified by Gemini 4 Neon on 2026-11-26, 2026-11-27, 2026-11-28, 2026-12-02
 //
 
 #pragma once
@@ -437,7 +437,23 @@ namespace merutilm::rff2 {
             } else {
                 z0 = next.try_normalized_value();
                 if constexpr (USE_HIGH_PREC_LO) {
-                    z0Lo = complex<double>::ZERO;
+                    // Store exact GMP residual (z - z0) in z0Lo so 106-bit MPA/AT stays exact without altering z0.
+                    if constexpr (std::is_same_v<Num, dex>) {
+                        const dd_dex diffRe = dd_dex::fromFpd(z.real) - dd_dex::fromDex(z0.re);
+                        const dd_dex diffIm = dd_dex::fromFpd(z.imag) - dd_dex::fromDex(z0.im);
+                        const int64_t shRe = diffRe.exp2 - z0.re.exp2;
+                        const int64_t shIm = diffIm.exp2 - z0.im.exp2;
+                        z0Lo = {diffRe.isZero() || shRe <= -1074 || shRe >= 1020
+                                        ? 0.0
+                                        : std::ldexp(diffRe.hi + diffRe.lo, static_cast<int>(shRe)),
+                                diffIm.isZero() || shIm <= -1074 || shIm >= 1020
+                                        ? 0.0
+                                        : std::ldexp(diffIm.hi + diffIm.lo, static_cast<int>(shIm))};
+                    } else {
+                        const dd_dex diffRe = dd_dex::fromFpd(z.real) - dd_dex::fromDouble(z0.re);
+                        const dd_dex diffIm = dd_dex::fromFpd(z.imag) - dd_dex::fromDouble(z0.im);
+                        z0Lo = {diffRe.toDouble(), diffIm.toDouble()};
+                    }
                 }
             }
         }
