@@ -1,4 +1,4 @@
-// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-27, 2026-12-02
+// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-27, 2026-12-02, 2026-12-04
 #include <dex.glsl>
 #include <mpa.glsl>
 #include <uint128.glsl>
@@ -29,7 +29,7 @@ layout (std430, set = DESC_RENDER_META, binding = 0) readonly buffer DexRenderMe
     double log_zoom;
     double bailout;
     double clarity_multiplier;
-    uint decimalize_iteration_method;
+    uint smooth_iteration;
     uint interior_detect_enabled;
     Dex divisor;
     Dex interior_radius;

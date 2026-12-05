@@ -1,6 +1,6 @@
 #version 450
 // Created by Gemini 4 Neon on 2026-11-25.
-// Modified by Gemini 4 Neon on 2026-11-27, 2026-11-28
+// Modified by Gemini 4 Neon on 2026-11-27, 2026-11-28, 2026-12-04
 #include <common.glsl>
 #include <mpa.glsl>
 
@@ -95,8 +95,10 @@ void main() {
     uint deg = clamp(tile_sa.header.degree, 4u, 12u);
     uint max_steps = tile_sa.header.max_steps;
     double eps = double(tile_sa.header.eps);
-    double bailout_safe = render_meta.bailout * 0.99;
-    double bailout2 = render_meta.bailout * render_meta.bailout;
+    // Cap Tile SA escape threshold so bailout2 stays finite in double; remaining escape steps finish in vk_iterate_dex.
+    double sa_bailout = min(render_meta.bailout, 1.0e70lf);
+    double bailout_safe = sa_bailout * 0.99lf;
+    double bailout2 = sa_bailout * sa_bailout;
 
     DexComplex dz_mid = dex_complex(dvec2(0.0));
     uint64_t ref_iter_mid = 0ul;

@@ -1,5 +1,5 @@
 #version 450
-// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-27, 2026-11-28, 2026-12-02
+// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-27, 2026-11-28, 2026-12-02, 2026-12-04
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_vote : require
@@ -637,9 +637,15 @@ void main() {
                 }
 
                 if (!(curr_distance2 <= bailout2)) {
-                    float prev_distance = sqrt(prev_distance2);
-                    float curr_distance = sqrt(curr_distance2);
-                    iteration_settings.iterations[index] = u128_to_dd_frac(iteration, double(get_exterior_double_value_iteration_ratio(prev_distance, curr_distance)));
+                    float inc;
+                    if (render_meta.bailout >= BAILOUT_THRESHOLD_ITERATION_SMOOTHING_METHOD) {
+                        inc = get_exterior_smooth_offset_from_log_norm(0.5 * log(curr_distance2));
+                    } else {
+                        float prev_distance = sqrt(prev_distance2);
+                        float curr_distance = sqrt(curr_distance2);
+                        inc = get_exterior_double_value_iteration_ratio(prev_distance, curr_distance);
+                    }
+                    iteration_settings.iterations[index] = u128_to_dd_frac(iteration, double(inc));
                     batch_data.staging_values[index].iteration = u128_from_u64(1ul);
                     batch_result_data.completed[index] = 1u;
                     ++local_escaped;

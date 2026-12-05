@@ -1,4 +1,4 @@
-// Modified by Gemini 4 Neon on 2026-11-24, 2026-11-25, 2026-11-27, 2026-11-28
+// Modified by Gemini 4 Neon on 2026-11-24, 2026-11-25, 2026-11-27, 2026-11-28, 2026-12-04
 #include <fex.glsl>
 #include <mpa.glsl>
 #include <uint128.glsl>
@@ -28,7 +28,7 @@ layout (std430, set = DESC_RENDER_META, binding = 0) readonly buffer RenderMeta 
     float log_zoom;
     float bailout;
     float clarity_multiplier;
-    uint decimalize_iteration_method;
+    uint smooth_iteration;
     uint interior_detect_enabled;
     Fex divisor;
     float interior_radius;

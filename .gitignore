@@ -1,4 +1,4 @@
-# Modified by Gemini 4 Neon on 2026-11-24
+# Modified by Gemini 4 Neon on 2026-11-24, 2026-12-05
 # Prerequisites
 *.d
 
@@ -54,3 +54,5 @@ publish.sh
 build.log
 /debug
 /extern/
+/pc/extern/imgui/
+/pc/extern/stb/

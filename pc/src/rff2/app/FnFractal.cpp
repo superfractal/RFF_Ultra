@@ -1,6 +1,6 @@
 //
 // Created by Merutilm on 2025-05-14.
-// Modified by Gemini 4 Neon on 2026-11-24, 2026-11-25, 2026-11-26, 2026-11-27, 2026-11-28
+// Modified by Gemini 4 Neon on 2026-11-24, 2026-11-25, 2026-11-26, 2026-11-27, 2026-11-28, 2026-12-04
 //
 
 #include "FnFractal.hpp"
@@ -214,10 +214,11 @@ namespace merutilm::rff2 {
         if (!calc.perturb.autoExtendMaxIteration)
             ImGui::EndDisabled();
 
-        if (ImGui::InputFloat("Set Bailout", &calc.general.bailout)) {
-            calc.general.bailout = std::clamp(calc.general.bailout, 2.001f, 32767.f);
+        if (ImGui::InputDouble("Set Bailout", &calc.general.bailout, 0.0, 0.0, "%.10g")) {
+            calc.general.bailout = std::clamp(calc.general.bailout, Constants::Fractal::BAILOUT_MIN,
+                                              Constants::Fractal::BAILOUT_MAX);
         }
-        ImGuiUtils::HelpMarker("Sets The Bailout radius");
+        ImGuiUtils::HelpMarker("Sets the bailout radius (2.001 to 1e300).");
 
 
         ImGui::InputScalar("Interior Detection Threshold", ImGuiDataType_U8, &calc.perturb.interiorDetectRadiusPower);
@@ -226,8 +227,8 @@ namespace merutilm::rff2 {
                                "if the distance is smaller than \"10^-value\", this pixel is set to interior and "
                                "all subsequent iterations are skipped. Set 0 to disable it.");
 
-        ImGuiUtils::Dropdown("Decimalize Iteration", &calc.perturb.decimalizeIterationMethod);
-        ImGuiUtils::HelpMarker("Sets the decimalization method of iterations.");
+        ImGui::Checkbox("Smooth Iteration", &calc.perturb.smoothIteration);
+        ImGuiUtils::HelpMarker("Sets smooth iterations.");
         ImGuiUtils::EndSettings();
     }
     void FnFractal::sa(RFF2 &app) {

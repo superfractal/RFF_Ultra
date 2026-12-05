@@ -1,5 +1,5 @@
 #version 450
-// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-27, 2026-11-28, 2026-12-02
+// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-27, 2026-11-28, 2026-12-02, 2026-12-04
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_vote : require
@@ -404,7 +404,11 @@ void main() {
     uint local_escaped_late = 0u;
     uint local_interior = 0u;
     uint local_hit_max = 0u;
-    double bailout2 = render_meta.bailout * render_meta.bailout;
+    Dex bailout_dex = dex(render_meta.bailout);
+    dex_normalize(bailout_dex);
+    Dex bailout2_dex = dex_sqr(bailout_dex);
+    dex_normalize(bailout2_dex);
+    bool use_large_bailout = (render_meta.bailout >= BAILOUT_THRESHOLD_ITERATION_SMOOTHING_METHOD);
     bool at_active = (use_at != 0u && at_meta.enabled != 0u);
     bool dual_at = (at_active && !tile_sa_enabled && active_ctrl.mode == 0u && total_work >= 8192u);
     double at_sqr_esc = at_active ? at_meta.sqr_escape_radius : 0.0;
@@ -670,7 +674,9 @@ void main() {
                             }
                             cur_orbit = render_meta.orbit[compress_fp64(ref_iteration)];
                             // Refresh curr_distance2 after MPA jump so smooth coloring uses post-jump distance.
-                            curr_distance2 = norm2_double(dex_complex_cast(dex_complex_add(cur_orbit, dz)));
+                            if (!use_large_bailout) {
+                                curr_distance2 = norm2_double(dex_complex_cast(dex_complex_add(cur_orbit, dz)));
+                            }
                         }
                     }
                 }
@@ -688,8 +694,20 @@ void main() {
                 }
 
                 DexComplex z = dex_complex_add(cur_orbit, dz);
-                prev_distance2 = curr_distance2;
-                curr_distance2 = norm2_double(dex_complex_cast(z));
+                bool z_finite = !(isnan(z.re.mantissa) || isinf(z.re.mantissa) || isnan(z.im.mantissa) || isinf(z.im.mantissa));
+                Dex z_norm2 = Dex(0L, 0.0lf);
+                if (z_finite) {
+                    DexComplex zn = z;
+                    dex_normalize(zn.re);
+                    dex_normalize(zn.im);
+                    z_norm2 = dex_add(dex_sqr(zn.re), dex_sqr(zn.im));
+                    dex_normalize(z_norm2);
+                    if (!use_large_bailout) {
+                        prev_distance2 = curr_distance2;
+                        curr_distance2 = dex_cast(z_norm2);
+                    }
+                }
+                bool escaped = !z_finite || !dex_le(z_norm2, bailout2_dex);
 
                 bool rebased = false;
                 if (u128_eq(ref_iteration, render_meta.max_ref_iteration) || dex_lt(max_dex(z), max_dex(dz))) {
@@ -701,7 +719,7 @@ void main() {
 
                 dex_complex_try_normalize(dz);
 
-                if (rebased && interior_enabled && curr_distance2 <= bailout2 && check_interior_and_apply(index, dz)) {
+                if (rebased && interior_enabled && !escaped && check_interior_and_apply(index, dz)) {
                     iteration_settings.iterations[index] = u128_to_dd(render_meta.max_iteration);
                     batch_data.staging_values[index].iteration = u128_from_u64(1ul);
                     batch_result_data.completed[index] = hold_on_max ? 3u : 1u;
@@ -710,10 +728,19 @@ void main() {
                     break;
                 }
 
-                if (!(curr_distance2 <= bailout2)) {
-                    double prev_distance = sqrt(prev_distance2);
-                    double curr_distance = sqrt(curr_distance2);
-                    iteration_settings.iterations[index] = u128_to_dd_frac(iteration, get_exterior_double_value_iteration_ratio_double(prev_distance, curr_distance));
+                if (escaped) {
+                    double inc = 0.0lf;
+                    if (z_finite) {
+                        if (use_large_bailout) {
+                            double ln_curr = 0.5lf * (ln_double(z_norm2.mantissa) + double(z_norm2.exponent) * LN2_DOUBLE);
+                            inc = get_exterior_smooth_offset_from_log_norm_double(ln_curr);
+                        } else {
+                            double prev_distance = sqrt(prev_distance2);
+                            double curr_distance = sqrt(curr_distance2);
+                            inc = get_exterior_double_value_iteration_ratio_double(prev_distance, curr_distance);
+                        }
+                    }
+                    iteration_settings.iterations[index] = u128_to_dd_frac(iteration, inc);
                     batch_data.staging_values[index].iteration = u128_from_u64(1ul);
                     batch_result_data.completed[index] = 1u;
                     ++local_escaped;

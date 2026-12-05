@@ -1,4 +1,4 @@
-// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-27, 2026-11-28, 2026-12-02
+// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-27, 2026-11-28, 2026-12-02, 2026-12-04
 
 #include <dd.glsl>
 #include <math_constants.glsl>
@@ -7,6 +7,9 @@
 
 #ifndef UTILS_PERTURBATION_FP64_INCLUDE
 #define UTILS_PERTURBATION_FP64_INCLUDE
+
+#define BAILOUT_THRESHOLD_ITERATION_SMOOTHING_METHOD 64.0lf
+const double LN2_DOUBLE = 0.6931471805599453094172321214581766lf;
 
 // Matches MB2RenderSetup::offsetConversion using the host-computed exp10(logZoom) divisor.
 DexComplex offset_conversion_dex(uvec2 pixel, uvec2 extent) {
@@ -19,62 +22,52 @@ uint compress_fp64(UInt128 ref_iteration) {
     return srpc_compress(srpc_meta.ref_comp_offset, srpc_meta.ref_comp_count, ref_iteration);
 }
 
-// Textbook artanh series for ln(x) on [1, 2] to full IEEE 754 binary64 precision (GLSL 450 lacks log(double)).
-double ln_1_to_2_double(double x) {
-    double t = (x - 1.0) / (x + 1.0);
+// Full-range binary64 natural logarithm via frexp range reduction to [1/sqrt(2), sqrt(2)] and artanh series (GLSL 450 lacks log(double)).
+double ln_double(double x) {
+    int e = 0;
+    double m = frexp(x, e);
+    if (m < 0.7071067811865475244lf) {
+        m *= 2.0lf;
+        e -= 1;
+    }
+    double t = (m - 1.0lf) / (m + 1.0lf);
     double u = t * t;
     double p = t;
     double s = t;
-    p *= u; s += p / 3.0;
-    p *= u; s += p / 5.0;
-    p *= u; s += p / 7.0;
-    p *= u; s += p / 9.0;
-    p *= u; s += p / 11.0;
-    p *= u; s += p / 13.0;
-    p *= u; s += p / 15.0;
-    p *= u; s += p / 17.0;
-    p *= u; s += p / 19.0;
-    p *= u; s += p / 21.0;
-    p *= u; s += p / 23.0;
-    p *= u; s += p / 25.0;
-    p *= u; s += p / 27.0;
-    p *= u; s += p / 29.0;
-    return 2.0 * s;
+    p *= u; s += p / 3.0lf;
+    p *= u; s += p / 5.0lf;
+    p *= u; s += p / 7.0lf;
+    p *= u; s += p / 9.0lf;
+    p *= u; s += p / 11.0lf;
+    p *= u; s += p / 13.0lf;
+    p *= u; s += p / 15.0lf;
+    p *= u; s += p / 17.0lf;
+    p *= u; s += p / 19.0lf;
+    p *= u; s += p / 21.0lf;
+    return 2.0lf * s + double(e) * LN2_DOUBLE;
 }
 
-double apply_decimalize_double(double ratio) {
-    switch (render_meta.decimalize_iteration_method) {
-        case DIM_NONE: {
-            ratio = 0.0;
-            break;
-        }
-        case DIM_LINEAR: {
-            break;
-        }
-        case DIM_SQUARE_ROOT: {
-            ratio = sqrt(ratio);
-            break;
-        }
-        case DIM_LOG: {
-            ratio = ln_1_to_2_double(clamp(ratio, 0.0, 1.0) + 1.0) / double(LN2);
-            break;
-        }
-        case DIM_LOGLOG: {
-            double r1 = ln_1_to_2_double(clamp(ratio, 0.0, 1.0) + 1.0) / double(LN2);
-            ratio = ln_1_to_2_double(clamp(r1, 0.0, 1.0) + 1.0) / double(LN2);
-            break;
-        }
-        default: break;
+// Smooth fractional iteration offset for bailout >= threshold using precomputed ln(|z|) to avoid |z|^2 overflow.
+double get_exterior_smooth_offset_from_log_norm_double(double ln_curr_distance) {
+    if (render_meta.smooth_iteration == 0u || !(ln_curr_distance > LN2_DOUBLE) || isinf(ln_curr_distance)) {
+        return 0.0lf;
     }
-    return ratio;
+    return 1.0lf - ln_double(ln_curr_distance / LN2_DOUBLE) / LN2_DOUBLE;
 }
 
 double get_exterior_double_value_iteration_ratio_double(double prev_distance, double curr_distance) {
-    if (prev_distance == curr_distance) {
-        return 0.0;
+    if (render_meta.smooth_iteration == 0u) {
+        return 0.0lf;
     }
-    double ratio = clamp((render_meta.bailout - prev_distance) / (curr_distance - prev_distance), 0.0, 1.0);
-    return apply_decimalize_double(ratio);
+    double bailout = render_meta.bailout;
+    if (bailout >= BAILOUT_THRESHOLD_ITERATION_SMOOTHING_METHOD) {
+        return get_exterior_smooth_offset_from_log_norm_double(ln_double(curr_distance));
+    }
+    if (prev_distance == curr_distance) {
+        return 0.0lf;
+    }
+    double ratio = clamp((bailout - prev_distance) / (curr_distance - prev_distance), 0.0lf, 1.0lf);
+    return ln_double(bailout * ratio + 1.0lf) / ln_double(bailout + 1.0lf);
 }
 
 // 106-bit extended-exponent EFT double-word helpers mirroring dd_dex.hpp for AT cw/dz conversion.

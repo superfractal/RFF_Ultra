@@ -1,7 +1,7 @@
 //
 // Created by Merutilm on 2025-08-08.
 // Modified by Opus 5.5 on 2026-11-23
-// Modified by Gemini 4 Neon on 2026-11-25, 2026-11-26, 2026-11-28
+// Modified by Gemini 4 Neon on 2026-11-25, 2026-11-26, 2026-11-28, 2026-12-04
 //
 
 // Moved from RFF2::genDefaultSettings so the GUI and RFF-headless share the same defaults.
@@ -28,7 +28,7 @@ namespace merutilm::rff2 {
         return Settings{
                 .file = {.autoSaveBackup = true},
                 .fractal =
-                        FractalSettings{.general = {.bailout = 2.1f, .logZoom = 2, .threads = 1},
+                        FractalSettings{.general = {.bailout = 2.1, .logZoom = 2, .threads = 1},
                                         .reference =
                                                 {
                                                         .center = fixed_point_complex("-0.85", "0",
@@ -55,7 +55,7 @@ namespace merutilm::rff2 {
                                                .tileSaEpsilonPower = -5.0f},
                                         .mpa = ClcApproxPresets::UltraFast().genMPA(),
                                         .perturb = {.maxIteration = 300,
-                                                    .decimalizeIterationMethod = FrtDecimalizeIterationMethod::LOG_LOG,
+                                                    .smoothIteration = true,
                                                     .autoMaxIteration = true,
                                                     .interiorDetectRadiusPower = 7,
                                                     .autoIterationMultiplier = 100,
@@ -83,7 +83,7 @@ namespace merutilm::rff2 {
         return Settings{
                 .file = {.autoSaveBackup = true},
                 .fractal =
-                        FractalSettings{.general = {.bailout = 2.1f,
+                        FractalSettings{.general = {.bailout = 2.1,
                                                     .logZoom = 2,
                                                     .threads = std::thread::hardware_concurrency() - 1},
                                         .reference =
@@ -109,7 +109,7 @@ namespace merutilm::rff2 {
                                                .tileSaEpsilonPower = -5.0f},
                                         .mpa = ClcApproxPresets::UltraFast().genMPA(),
                                         .perturb = {.maxIteration = 300,
-                                                    .decimalizeIterationMethod = FrtDecimalizeIterationMethod::LOG_LOG,
+                                                    .smoothIteration = true,
                                                     .autoMaxIteration = true,
                                                     .interiorDetectRadiusPower = 7,
                                                     .autoIterationMultiplier = 100,

@@ -1,6 +1,6 @@
 //
 // Modified by Opus 5.5 on 2026-11-22, 2026-11-23
-// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-27
+// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-27, 2026-12-04
 //
 
 #pragma once
@@ -55,7 +55,8 @@ namespace merutilm::rff2::MB2RenderSetup {
                                           const bool computeShaderFp64 = false) {
         if (computeShader) {
             if (computeShaderFp64) {
-                if (logZoomTest > Constants::Fractal::MULTITHREAD_ZOOM_THRESHOLD) {
+                if (logZoomTest > Constants::Fractal::MULTITHREAD_ZOOM_THRESHOLD ||
+                    frt.general.bailout > Constants::Fractal::BAILOUT_DOUBLE_SAFE_MAX) {
                     return DexMB2RenderData::createRenderData(state, frt, computeShader, buffer, dcMax, exp10,
                                                               refInitialCapacity, std::forward<FnRefCalc>(fnRefCalc),
                                                               std::forward<FnSeriesApprox>(fnSeriesApprox),
@@ -66,7 +67,8 @@ namespace merutilm::rff2::MB2RenderSetup {
                                                              std::forward<FnSeriesApprox>(fnSeriesApprox),
                                                              std::forward<FnCreatingTable>(fnCreatingTable), result);
             }
-            if (logZoomTest > Constants::Fractal::COMPUTESHADER_ZOOM_THRESHOLD) {
+            if (logZoomTest > Constants::Fractal::COMPUTESHADER_ZOOM_THRESHOLD ||
+                frt.general.bailout > Constants::Fractal::BAILOUT_FLOAT_SAFE_MAX) {
                 return FexMB2RenderData::createRenderData(state, frt, computeShader, buffer, dcMax, exp10,
                                                           refInitialCapacity, std::forward<FnRefCalc>(fnRefCalc),
                                                           std::forward<FnSeriesApprox>(fnSeriesApprox),
@@ -77,7 +79,8 @@ namespace merutilm::rff2::MB2RenderSetup {
                                                         std::forward<FnSeriesApprox>(fnSeriesApprox),
                                                         std::forward<FnCreatingTable>(fnCreatingTable), result);
         }
-        if (logZoomTest > Constants::Fractal::MULTITHREAD_ZOOM_THRESHOLD) {
+        if (logZoomTest > Constants::Fractal::MULTITHREAD_ZOOM_THRESHOLD ||
+            frt.general.bailout > Constants::Fractal::BAILOUT_DOUBLE_SAFE_MAX) {
             return DexMB2RenderData::createRenderData(state, frt, computeShader, buffer, dcMax, exp10,
                                                       refInitialCapacity, std::forward<FnRefCalc>(fnRefCalc),
                                                       std::forward<FnSeriesApprox>(fnSeriesApprox),

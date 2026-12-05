@@ -1,6 +1,6 @@
 //
 // Modified by Opus 5.5 on 2026-11-22, 2026-11-23
-// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-26, 2026-11-28, 2026-11-30, 2026-12-01
+// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-26, 2026-11-28, 2026-11-30, 2026-12-01, 2026-12-04
 //
 
 #pragma once
@@ -23,7 +23,7 @@ namespace merutilm::rff2 {
 
         static constexpr auto FORMAT = "RFF_Ultra settings";
         static constexpr auto LEGACY_FORMAT = "RFF_Colab settings";
-        static constexpr uint32_t VERSION = 8;
+        static constexpr uint32_t VERSION = 9;
 
         Settings settings;
         // GUI window (swapchain) size; the iteration buffer is this times the clarity multiplier.

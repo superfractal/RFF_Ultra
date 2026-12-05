@@ -1,6 +1,6 @@
 //
 // Created by Merutilm on 8/24/26.
-// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-27, 2026-11-28
+// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-27, 2026-11-28, 2026-12-04
 //
 
 #pragma once
@@ -11,6 +11,7 @@
 #include <vector>
 #include <vulkan-helper/engine/executor/ScopedNewCommandBufferExecutor.hpp>
 #include "../calc/rff_math.hpp"
+#include "../constants/FractalConstants.hpp"
 #include "../mrthy/ATInfo.hpp"
 #include "../mrthy/MPAIndexMapper.hpp"
 #include "../mrthy/MPAInfo.hpp"
@@ -131,6 +132,7 @@ namespace merutilm::rff2 {
     struct CPCIterate final : public vkh::ComputePipelineConfigurator {
 
         static constexpr bool IS_FP64 = std::is_same_v<Num, double> || std::is_same_v<Num, dex>;
+        static constexpr bool IS_FEX = std::is_same_v<Num, fex>;
 
         static constexpr uint32_t SET_ITERATION = 0;
 
@@ -141,15 +143,13 @@ namespace merutilm::rff2 {
         static constexpr uint32_t TARGET_RM_LOG_ZOOM = 2;
         static constexpr uint32_t TARGET_RM_BAILOUT = 3;
         static constexpr uint32_t TARGET_RM_CLARITY_MULTIPLIER = 4;
-        static constexpr uint32_t TARGET_RM_DECIMALIZE_ITERATION_METHOD = 5;
+        static constexpr uint32_t TARGET_RM_SMOOTH_ITERATION = 5;
         static constexpr uint32_t TARGET_RM_INTERIOR_DETECT_ENABLED = 6;
         static constexpr uint32_t TARGET_RM_DIVISOR = 7;
-        static constexpr uint32_t TARGET_RM_INTERIOR_RADIUS = 8;
-        static constexpr uint32_t TARGET_RM_OFFSET = 9;
-        static constexpr uint32_t TARGET_RM_ORBIT = 10;
-        static constexpr uint32_t TARGET_RM_INTERIOR_RADIUS_ACTIVE = TARGET_RM_INTERIOR_RADIUS;
-        static constexpr uint32_t TARGET_RM_OFFSET_ACTIVE = TARGET_RM_OFFSET;
-        static constexpr uint32_t TARGET_RM_ORBIT_ACTIVE = TARGET_RM_ORBIT;
+        static constexpr uint32_t TARGET_RM_BAILOUT_FEX = 8;
+        static constexpr uint32_t TARGET_RM_INTERIOR_RADIUS_ACTIVE = IS_FEX ? 9 : 8;
+        static constexpr uint32_t TARGET_RM_OFFSET_ACTIVE = IS_FEX ? 10 : 9;
+        static constexpr uint32_t TARGET_RM_ORBIT_ACTIVE = IS_FEX ? 11 : 10;
 
         static constexpr uint32_t BINDING_RM_TABLE_INFO_UBO = 1;
         static constexpr uint32_t TARGET_RM_TABLE_LEN = 0;
@@ -692,20 +692,25 @@ namespace merutilm::rff2 {
         rmSSBOHost.template set<itt::GpuUInt128>(TARGET_RM_MAX_ITERATION, itt::GpuUInt128::from(maxIteration));
         rmSSBOHost.template set<itt::GpuUInt128>(TARGET_RM_MAX_REF_ITERATION, itt::GpuUInt128::from(longestPeriod));
         if constexpr (IS_FP64) {
+            const double gpuBailout = std::is_same_v<Num, double>
+                                              ? std::min(frt.general.bailout, Constants::Fractal::BAILOUT_DOUBLE_SAFE_MAX)
+                                              : frt.general.bailout;
             rmSSBOHost.template set<double>(TARGET_RM_LOG_ZOOM, frt.general.logZoom);
-            rmSSBOHost.template set<double>(TARGET_RM_BAILOUT, static_cast<double>(frt.general.bailout));
+            rmSSBOHost.template set<double>(TARGET_RM_BAILOUT, gpuBailout);
             rmSSBOHost.template set<double>(TARGET_RM_CLARITY_MULTIPLIER,
                                             static_cast<double>(render.display.clarityMultiplier));
-            rmSSBOHost.template set<uint32_t>(TARGET_RM_DECIMALIZE_ITERATION_METHOD,
-                                              static_cast<uint32_t>(frt.perturb.decimalizeIterationMethod));
+            rmSSBOHost.template set<uint32_t>(TARGET_RM_SMOOTH_ITERATION,
+                                              static_cast<uint32_t>(frt.perturb.smoothIteration));
             rmSSBOHost.template set<uint32_t>(TARGET_RM_INTERIOR_DETECT_ENABLED, interiorEnabled);
             rmSSBOHost.template set<dex>(TARGET_RM_DIVISOR, rff_math::exp10(frt.general.logZoom));
         } else {
+            const float gpuBailoutFloat =
+                    static_cast<float>(std::min(frt.general.bailout, Constants::Fractal::BAILOUT_FLOAT_SAFE_MAX));
             rmSSBOHost.template set<float>(TARGET_RM_LOG_ZOOM, frt.general.logZoom);
-            rmSSBOHost.template set<float>(TARGET_RM_BAILOUT, frt.general.bailout);
+            rmSSBOHost.template set<float>(TARGET_RM_BAILOUT, gpuBailoutFloat);
             rmSSBOHost.template set<float>(TARGET_RM_CLARITY_MULTIPLIER, render.display.clarityMultiplier);
-            rmSSBOHost.template set<uint32_t>(TARGET_RM_DECIMALIZE_ITERATION_METHOD,
-                                              static_cast<uint32_t>(frt.perturb.decimalizeIterationMethod));
+            rmSSBOHost.template set<uint32_t>(TARGET_RM_SMOOTH_ITERATION,
+                                              static_cast<uint32_t>(frt.perturb.smoothIteration));
             rmSSBOHost.template set<uint32_t>(TARGET_RM_INTERIOR_DETECT_ENABLED, interiorEnabled);
             // Upload host-computed exp10(logZoom) divisor so FP32 does not quantize logZoom in shader.
             dex divDex = rff_math::exp10(frt.general.logZoom);
@@ -713,6 +718,11 @@ namespace merutilm::rff2 {
             rmSSBOHost.template set<fex>(
                     TARGET_RM_DIVISOR,
                     fex{static_cast<int32_t>(divDex.exp2), static_cast<float>(divDex.mantissa)});
+            if constexpr (IS_FEX) {
+                dex bailDex(frt.general.bailout);
+                bailDex.normalize();
+                rmSSBOHost.template set<fex>(TARGET_RM_BAILOUT_FEX, static_cast<fex>(bailDex));
+            }
         }
         rmSSBOHost.template set<Num>(TARGET_RM_INTERIOR_RADIUS_ACTIVE, interiorRadius);
         rmSSBOHost.template set<complex<Num>>(TARGET_RM_OFFSET_ACTIVE, static_cast<complex<Num>>(offset));
@@ -836,16 +846,19 @@ namespace merutilm::rff2 {
             homRm.template reserve<double>(TARGET_RM_LOG_ZOOM);
             homRm.template reserve<double>(TARGET_RM_BAILOUT);
             homRm.template reserve<double>(TARGET_RM_CLARITY_MULTIPLIER);
-            homRm.template reserve<uint32_t>(TARGET_RM_DECIMALIZE_ITERATION_METHOD);
+            homRm.template reserve<uint32_t>(TARGET_RM_SMOOTH_ITERATION);
             homRm.template reserve<uint32_t>(TARGET_RM_INTERIOR_DETECT_ENABLED);
             homRm.template reserve<dex>(TARGET_RM_DIVISOR);
         } else {
             homRm.template reserve<float>(TARGET_RM_LOG_ZOOM);
             homRm.template reserve<float>(TARGET_RM_BAILOUT);
             homRm.template reserve<float>(TARGET_RM_CLARITY_MULTIPLIER);
-            homRm.template reserve<uint32_t>(TARGET_RM_DECIMALIZE_ITERATION_METHOD);
+            homRm.template reserve<uint32_t>(TARGET_RM_SMOOTH_ITERATION);
             homRm.template reserve<uint32_t>(TARGET_RM_INTERIOR_DETECT_ENABLED);
             homRm.template reserve<fex>(TARGET_RM_DIVISOR);
+            if constexpr (IS_FEX) {
+                homRm.template reserve<fex>(TARGET_RM_BAILOUT_FEX);
+            }
         }
         homRm.template reserve<Num>(TARGET_RM_INTERIOR_RADIUS_ACTIVE);
         homRm.template reserve<complex<Num>>(TARGET_RM_OFFSET_ACTIVE);

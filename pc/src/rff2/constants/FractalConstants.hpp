@@ -1,5 +1,6 @@
 //
 // Created by Merutilm on 2025-08-09.
+// Modified by Gemini 4 Neon on 2026-12-04
 //
 
 #pragma once
@@ -15,5 +16,11 @@ namespace merutilm::rff2::Constants::Fractal {
     constexpr uint16_t GAUSSIAN_MAX_WIDTH = 200;
     constexpr double MAX_LOC_LEN = 5;
     constexpr int64_t EXP10_ADDITION = 15;
+    constexpr double BAILOUT_MIN = 2.001;
+    constexpr double BAILOUT_MAX = 1e300;
+    constexpr double BAILOUT_THRESHOLD_ITERATION_SMOOTHING_METHOD = 64.0;
+    // Primitive float/double paths guarantee z^2 and |z|^2 stay finite (4 * B^4 < max) even under -ffast-math.
+    constexpr double BAILOUT_FLOAT_SAFE_MAX = 1e8;
+    constexpr double BAILOUT_DOUBLE_SAFE_MAX = 1e70;
     constexpr size_t MAX_PALETTE_LEN = 1000000;
 } // namespace merutilm::rff2::Constants::Fractal

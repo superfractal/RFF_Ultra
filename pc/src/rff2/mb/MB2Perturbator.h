@@ -1,12 +1,13 @@
 //
 // Created by Merutilm on 2025-05-18.
-// Modified by Gemini 4 Neon on 2026-11-24, 2026-11-27, 2026-11-28, 2026-12-02
+// Modified by Gemini 4 Neon on 2026-11-24, 2026-11-27, 2026-11-28, 2026-12-02, 2026-12-04
 //
 
 #pragma once
 
 #include "../mrthy/MPATable.hpp"
 #include "../parallel/ParallelRenderState.h"
+#include "../settings/FrtDecimalizeIterationMethodUtil.h"
 #include "../settings/FrtGeneralSettings.hpp"
 #include "../settings/FrtMPASettings.h"
 #include "../settings/FrtPerturbSettings.hpp"
@@ -124,9 +125,24 @@ namespace merutilm::rff2 {
 
             return false;
         }
+        using Dist2 = std::conditional_t<rff_math::is_exponent<Num>, Num, double>;
+
+        static Dist2 calcDistance2(const complex<Num> &z) {
+            if constexpr (rff_math::is_exponent<Num>) {
+                complex<Num> zn = z;
+                zn.re.normalize();
+                zn.im.normalize();
+                Num d2 = zn.norm_sqr();
+                d2.normalize();
+                return d2;
+            } else {
+                return static_cast<complex<double>>(z).norm_sqr();
+            }
+        }
+
         void applyMPApproximation(ReferenceView<Num> &referenceView, MPAView<Num> &mpaView, complex<Num> &dz,
                                   const complex<Num> &dc, itt::ptb &iteration, itt::ref &refIteration,
-                                  double &currDistance2) const {
+                                  Dist2 &currDistance2) const {
             if (const PA<Num> *paPtr = mpaView.lookup(referenceView, refIteration, dz, zoomedOutMpaGuard ? &dc : nullptr);
                 paPtr != nullptr) {
                 const PA<Num> &pa = *paPtr;
@@ -135,12 +151,12 @@ namespace merutilm::rff2 {
                 iteration += pa.skip;
                 refIteration += pa.skip;
                 // Refresh currDistance2 to the post-jump state so smooth coloring never uses stale pre-jump distance.
-                currDistance2 = static_cast<complex<double>>(referenceView.get() + dz).norm_sqr();
+                currDistance2 = calcDistance2(referenceView.get() + dz);
             }
         }
 
         void applySeriesApproximation(ReferenceView<Num> &referenceView, complex<Num> &dz, const complex<Num> &dc,
-                                      itt::ptb &iteration, itt::ref &refIteration, double &currDistance2) const {
+                                      itt::ptb &iteration, itt::ref &refIteration, Dist2 &currDistance2) const {
             const complex dcSa = {dex{dc.re}, dex{dc.im}};
             complex dcSaM = dcSa;
             complex dzSa = complex<dex>::ZERO;
@@ -155,12 +171,12 @@ namespace merutilm::rff2 {
             // Sync ReferenceView to the SA skip index so subsequent perturbation steps read matching Z_n.
             referenceView.setIndex(refIteration);
             dz = {Num(dzSa.re), Num(dzSa.im)};
-            currDistance2 = static_cast<complex<double>>(referenceView.get() + dz).norm_sqr();
+            currDistance2 = calcDistance2(referenceView.get() + dz);
         }
 
-        static void updateDistance(const complex<Num> &z, double &prevDistance2, double &currDistance2) {
+        static void updateDistance(const complex<Num> &z, Dist2 &prevDistance2, Dist2 &currDistance2) {
             prevDistance2 = currDistance2;
-            currDistance2 = static_cast<complex<double>>(z).norm_sqr();
+            currDistance2 = calcDistance2(z);
         }
 
         static bool tryRebase(ReferenceView<Num> &view, const complex<Num> &z, complex<Num> &dz, itt::ref &refIteration,
@@ -190,17 +206,17 @@ namespace merutilm::rff2 {
 
         void calcInitialIteration(ReferenceView<Num> &referenceView, complex<Num> &dz, const complex<dex> &dcPix,
                                   const complex<Num> &dc, itt::ptb &iteration, itt::ref &refIteration,
-                                  const itt::ptb maxIteration, double &currDistance2) const {
+                                  const itt::ptb maxIteration, Dist2 &currDistance2) const {
             if (saSettings.use) {
                 applySeriesApproximation(referenceView, dz, dc, iteration, refIteration, currDistance2);
             } else {
                 dz = complex<Num>::ZERO;
                 iteration = 0;
                 refIteration = 0;
-                currDistance2 = 0.0;
+                currDistance2 = Dist2(0);
                 if (!bypassMpa && mpaSettings.useAt && !ptbSettings.absoluteIterationMode && table.atInfo.enabled) {
                     table.atInfo.initializePixel(dcPix, dc, maxIteration, dz, iteration);
-                    currDistance2 = static_cast<complex<double>>(dz).norm_sqr();
+                    currDistance2 = calcDistance2(dz);
                 }
             }
         }
@@ -214,8 +230,27 @@ namespace merutilm::rff2 {
             const itt::ptb maxIteration = ptbSettings.maxIteration;
             const itt::ref maxRefIteration = reference.longestPeriod();
             const Num interiorRadius = calcInteriorLinearRadius(dcMax, ptbSettings.interiorDetectRadiusPower);
-            const double bailout2 = generalSettings.bailout * generalSettings.bailout;
-            const double basicInteriorMaxZoom = std::is_same_v<Num, float> ? 6.0 : 14.0;
+            const double effectiveBailout = [&]() {
+                if constexpr (std::is_same_v<Num, float>) {
+                    return std::min(generalSettings.bailout, Constants::Fractal::BAILOUT_FLOAT_SAFE_MAX);
+                } else if constexpr (std::is_same_v<Num, double>) {
+                    return std::min(generalSettings.bailout, Constants::Fractal::BAILOUT_DOUBLE_SAFE_MAX);
+                } else {
+                    return generalSettings.bailout;
+                }
+            }();
+            const Dist2 bailout2 = [&]() {
+                if constexpr (rff_math::is_exponent<Num>) {
+                    dex bDex(effectiveBailout);
+                    bDex.normalize();
+                    dex b2Dex = bDex * bDex;
+                    b2Dex.normalize();
+                    return static_cast<Num>(b2Dex);
+                } else {
+                    return effectiveBailout * effectiveBailout;
+                }
+            }();
+            const double basicInteriorMaxZoom = (std::is_same_v<Num, float> || std::is_same_v<Num, fex>) ? 6.0 : 14.0;
 
             // basic interior detection (gated identically to GPU to avoid deep-zoom double rounding)
             ReferenceView<Num> referenceView = reference.makeReferenceView();
@@ -233,7 +268,7 @@ namespace merutilm::rff2 {
             complex<Num> dz;
             itt::ptb iteration;
             itt::ref refIteration;
-            double currDistance2 = 0.0;
+            Dist2 currDistance2 = Dist2(0);
             calcInitialIteration(referenceView, dz, dc, dc0, iteration, refIteration, maxIteration, currDistance2);
             if (refIteration > 0) {
                 const complex<Num> zInit = referenceView.get() + dz;
@@ -245,7 +280,7 @@ namespace merutilm::rff2 {
             // init local variables
             std::array<complex<Num>, PERIODIC_POINT_HISTORY_LENGTH> pdz = {};
             uint32_t pdzCount = 0;
-            double prevDistance2 = 0.0;
+            Dist2 prevDistance2 = Dist2(0);
 
             // predefined variables (uninitialized)
             itt::ptb absIteration;
@@ -291,13 +326,27 @@ namespace merutilm::rff2 {
             if (iteration >= maxIteration)
                 return itt::IterDD::fromU128(maxIteration);
 
-            const double prevDistance = std::sqrt(prevDistance2);
-            const double currDistance = std::sqrt(currDistance2);
+            double inc = 0.0;
+            if (ptbSettings.smoothIteration) {
+                if (effectiveBailout >= Constants::Fractal::BAILOUT_THRESHOLD_ITERATION_SMOOTHING_METHOD) {
+                    double lnCurr = 0.0;
+                    if constexpr (rff_math::is_exponent<Num>) {
+                        if (!currDistance2.is_zero()) {
+                            lnCurr = 0.5 * rff_math::log(currDistance2);
+                        }
+                    } else if (currDistance2 > 0.0) {
+                        lnCurr = 0.5 * std::log(currDistance2);
+                    }
+                    inc = FrtDecimalizeIterationMethodUtil::getExteriorSmoothOffsetFromLogNorm(lnCurr);
+                } else {
+                    const double prevDistance = std::sqrt(static_cast<double>(prevDistance2));
+                    const double currDistance = std::sqrt(static_cast<double>(currDistance2));
+                    inc = FrtDecimalizeIterationMethodUtil::getExteriorDoubleValueIterationRatio(
+                            prevDistance, currDistance, effectiveBailout);
+                }
+            }
 
-            return itt::IterDD::fromU128Frac(
-                    iteration,
-                    FrtDecimalizeIterationMethodUtil::getExteriorDoubleValueIterationRatio(
-                            prevDistance, currDistance, ptbSettings.decimalizeIterationMethod, generalSettings.bailout));
+            return itt::IterDD::fromU128Frac(iteration, inc);
         }
 
         void checkInteriorAndApplyBatch(

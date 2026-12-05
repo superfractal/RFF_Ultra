@@ -1,6 +1,6 @@
 //
 // Created by Merutilm on 11/8/26.
-// Modified by Gemini 4 Neon on 2026-11-26, 2026-11-27, 2026-11-28, 2026-12-02
+// Modified by Gemini 4 Neon on 2026-11-26, 2026-11-27, 2026-11-28, 2026-12-02, 2026-12-04
 //
 
 #pragma once
@@ -474,7 +474,15 @@ namespace merutilm::rff2 {
     }
     template<Number Num, FnListeners::FnRefCalc FnRefCalc>
     bool MB2ReferenceGenerator<Num, FnRefCalc>::tryUpdateAnBn(Num &radius2) {
-        radius2 = z0.norm_sqr();
+        if constexpr (rff_math::is_exponent<Num>) {
+            complex<Num> z0Norm = z0;
+            z0Norm.re.normalize();
+            z0Norm.im.normalize();
+            radius2 = z0Norm.norm_sqr();
+            radius2.normalize();
+        } else {
+            radius2 = z0.norm_sqr();
+        }
         const complex<dex> z0Dex = toComplexDex(z0);
         const dex r2Dex = toDex(radius2);
         const complex<dex> z0TwoDex = (z0Dex * dex(2.0)).try_normalized_value();
@@ -2145,8 +2153,22 @@ namespace merutilm::rff2 {
         checkpoints.reserve(generalSettings.threads + 1);
         z.try_realloc_inc(-z.real.exp2div64 * 2 + 2);
 
-        auto bailoutSqr = Num(generalSettings.bailout * generalSettings.bailout);
-        const dex bailoutSqrDex(static_cast<double>(generalSettings.bailout) * generalSettings.bailout);
+        dex bailoutDex(generalSettings.bailout);
+        bailoutDex.normalize();
+        dex bailoutSqrDex = bailoutDex * bailoutDex;
+        bailoutSqrDex.normalize();
+        Num bailoutSqr;
+        if constexpr (std::is_same_v<Num, float>) {
+            const double b = std::min(generalSettings.bailout, Constants::Fractal::BAILOUT_FLOAT_SAFE_MAX);
+            bailoutSqr = static_cast<float>(b * b);
+        } else if constexpr (std::is_same_v<Num, double>) {
+            const double b = std::min(generalSettings.bailout, Constants::Fractal::BAILOUT_DOUBLE_SAFE_MAX);
+            bailoutSqr = b * b;
+        } else if constexpr (std::is_same_v<Num, fex>) {
+            bailoutSqr = static_cast<fex>(bailoutSqrDex);
+        } else {
+            bailoutSqr = bailoutSqrDex;
+        }
 
 
         Num minZRadius = Num(1);
@@ -2184,7 +2206,7 @@ namespace merutilm::rff2 {
             const complex<dex> preA = useRm ? fzgAn : complex<dex>::ONE;
             const complex<dex> preB = useRm ? fpgBn : complex<dex>::ZERO;
 
-            if (!tryUpdateAnBn(radius2) || !(z0.norm_sqr() < bailoutSqr)) {
+            if (!tryUpdateAnBn(radius2) || !(radius2 < bailoutSqr)) {
                 break;
             }
 

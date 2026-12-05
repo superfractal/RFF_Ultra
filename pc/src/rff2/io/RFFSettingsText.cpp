@@ -1,11 +1,11 @@
 //
 // Modified by Opus 5.5 on 2026-11-22, 2026-11-23
-// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-26, 2026-11-28, 2026-11-30, 2026-12-01
+// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-26, 2026-11-28, 2026-11-30, 2026-12-01, 2026-12-04
 //
 
 #include "RFFSettingsText.hpp"
 
-#include <array>
+#include <bit>
 #include <charconv>
 #include <format>
 #include <fstream>
@@ -16,6 +16,8 @@
 #include <utility>
 #include <vector>
 
+#include "../constants/FractalConstants.hpp"
+
 namespace merutilm::rff2 {
 
     namespace {
@@ -25,26 +27,12 @@ namespace merutilm::rff2 {
             std::function<bool(std::string_view)> set;
         };
 
-        constexpr std::array<std::pair<FrtDecimalizeIterationMethod, std::string_view>, 5> DECIMALIZE_NAMES = {{
-                {FrtDecimalizeIterationMethod::NONE, "NONE"},
-                {FrtDecimalizeIterationMethod::LINEAR, "LINEAR"},
-                {FrtDecimalizeIterationMethod::SQUARE_ROOT, "SQUARE_ROOT"},
-                {FrtDecimalizeIterationMethod::LOG, "LOG"},
-                {FrtDecimalizeIterationMethod::LOG_LOG, "LOG_LOG"},
-        }};
-
         template<typename T>
         Field field(std::string key, T &ref) {
             Field f{.key = std::move(key)};
             f.get = [&ref]() -> std::string {
                 if constexpr (std::is_same_v<T, bool>) {
                     return ref ? "true" : "false";
-                } else if constexpr (std::is_same_v<T, FrtDecimalizeIterationMethod>) {
-                    for (const auto &[v, name]: DECIMALIZE_NAMES) {
-                        if (v == ref)
-                            return std::string(name);
-                    }
-                    return std::to_string(static_cast<uint32_t>(ref));
                 } else if constexpr (std::is_floating_point_v<T>) {
                     return std::format("{}", ref); // shortest text that reads back to the same value
                 } else if constexpr (std::is_signed_v<T>) {
@@ -62,14 +50,6 @@ namespace merutilm::rff2 {
                     if (text == "false") {
                         ref = false;
                         return true;
-                    }
-                    return false;
-                } else if constexpr (std::is_same_v<T, FrtDecimalizeIterationMethod>) {
-                    for (const auto &[v, name]: DECIMALIZE_NAMES) {
-                        if (name == text) {
-                            ref = v;
-                            return true;
-                        }
                     }
                     return false;
                 } else {
@@ -106,11 +86,14 @@ namespace merutilm::rff2 {
                             .get = [&frt]() { return std::format("{}", frt.general.bailout); },
                             .set =
                                     [&frt](const std::string_view text) {
-                                        float parsed = 0.0f;
+                                        double parsed = 0.0;
                                         const auto [ptr, ec] =
                                                 std::from_chars(text.data(), text.data() + text.size(), parsed);
+                                        const uint64_t bits = std::bit_cast<uint64_t>(parsed);
                                         if (ec != std::errc() || ptr != text.data() + text.size() ||
-                                            !(parsed >= 2.001f && parsed <= 32767.0f)) {
+                                            ((bits >> 52) & 0x7FFull) == 0x7FFull ||
+                                            parsed < Constants::Fractal::BAILOUT_MIN ||
+                                            parsed > Constants::Fractal::BAILOUT_MAX) {
                                             return false;
                                         }
                                         frt.general.bailout = parsed;
@@ -138,7 +121,7 @@ namespace merutilm::rff2 {
                     field("fractal.mpa.max_multiplier_between_level", frt.mpa.maxMultiplierBetweenLevel),
                     field("fractal.mpa.epsilon_power", frt.mpa.epsilonPower),
                     field("fractal.mpa.use_at", frt.mpa.useAt),
-                    field("fractal.perturb.decimalize_iteration_method", frt.perturb.decimalizeIterationMethod),
+                    field("fractal.perturb.smooth_iteration", frt.perturb.smoothIteration),
                     field("fractal.perturb.auto_max_iteration", frt.perturb.autoMaxIteration),
                     field("fractal.perturb.interior_detect_radius_power", frt.perturb.interiorDetectRadiusPower),
                     field("fractal.perturb.auto_iteration_multiplier", frt.perturb.autoIterationMultiplier),

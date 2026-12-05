@@ -1,10 +1,12 @@
-// Modified by Gemini 4 Neon on 2026-11-24, 2026-11-25, 2026-11-27, 2026-11-28
+// Modified by Gemini 4 Neon on 2026-11-24, 2026-11-25, 2026-11-27, 2026-11-28, 2026-12-04
 
 #include <utils_complex.glsl>
 #include <utils_srpc.glsl>
 
 #ifndef UTILS_PERTURBATION_INCLUDE
 #define UTILS_PERTURBATION_INCLUDE
+
+#define BAILOUT_THRESHOLD_ITERATION_SMOOTHING_METHOD 64.0
 
 
 FexComplex offset_conversion(uvec2 pixel, uvec2 extent) {
@@ -18,30 +20,12 @@ uint compress(UInt128 ref_iteration) {
 }
 
 
-float apply_decimalize(float ratio) {
-    switch (render_meta.decimalize_iteration_method) {
-        case DIM_NONE: {
-                           ratio = 0;
-                           break;
-                       }
-        case DIM_LINEAR: {
-                           break;
-                       }
-        case DIM_SQUARE_ROOT: {
-                           ratio = sqrt(ratio);
-                           break;
-                       }
-        case DIM_LOG: {
-                           ratio = log(ratio + 1) / LN2;
-                           break;
-                       }
-        case DIM_LOGLOG: {
-                           ratio = log(log(ratio + 1) / LN2 + 1) / LN2;
-                           break;
-                       }
-        default: break;
+// Smooth fractional iteration offset for bailout >= threshold using precomputed ln(|z|) to avoid |z|^2 overflow.
+float get_exterior_smooth_offset_from_log_norm(float ln_curr_distance) {
+    if (render_meta.smooth_iteration == 0u || !(ln_curr_distance > LN2) || isinf(ln_curr_distance)) {
+        return 0.0;
     }
-    return ratio;
+    return 1.0 - log(ln_curr_distance / LN2) / LN2;
 }
 
 float get_exterior_double_value_iteration_ratio(float prev_distance, float curr_distance) {
@@ -55,11 +39,18 @@ float get_exterior_double_value_iteration_ratio(float prev_distance, float curr_
     // a : b ratio
     // ratio = a / (a + b) = (b - p) / (c - p)
 
+    if (render_meta.smooth_iteration == 0u) {
+        return 0.0;
+    }
+    float bailout = render_meta.bailout;
+    if (bailout >= BAILOUT_THRESHOLD_ITERATION_SMOOTHING_METHOD) {
+        return get_exterior_smooth_offset_from_log_norm(log(curr_distance));
+    }
     if (prev_distance == curr_distance) {
         return 0.0;
     }
-    float ratio = clamp((render_meta.bailout - prev_distance) / (curr_distance - prev_distance), 0.0, 1.0);
-    return apply_decimalize(ratio);
+    float ratio = clamp((bailout - prev_distance) / (curr_distance - prev_distance), 0.0, 1.0);
+    return log(bailout * ratio + 1.0) / log(bailout + 1.0);
 }
 
 // Single FP32 AT step matching w = w^2 + cw.

@@ -1,3 +1,5 @@
+// Modified by Gemini 4 Neon on 2026-12-04
+
 #ifndef ENUMS_INCLUDE
 #define ENUMS_INCLUDE
 
@@ -16,13 +18,6 @@
 #define ST_SINGLE_DIRECTION 1
 #define ST_SMOOTH 2
 #define ST_SMOOTH_SQUARED 3
-
-// Decimalize Iteration Method
-#define DIM_NONE 0
-#define DIM_LINEAR 1
-#define DIM_SQUARE_ROOT 2
-#define DIM_LOG 3
-#define DIM_LOGLOG 4
 
 // Perturbation Main Iterator
 #define PMI_CPU 0

@@ -1,4 +1,4 @@
-// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-28
+// Modified by Gemini 4 Neon on 2026-11-23, 2026-11-28, 2026-12-04
 
 #include <dex.glsl>
 
@@ -115,6 +115,11 @@ bool dex_lt(Dex a, Dex b) {
 bool dex_gt(Dex a, Dex b) {
     Dex v = dex_sub(a, b);
     return v.mantissa > 0.0;
+}
+
+bool dex_le(Dex a, Dex b) {
+    Dex v = dex_sub(a, b);
+    return v.mantissa <= 0.0;
 }
 
 Dex dex_max(Dex a, Dex b) {

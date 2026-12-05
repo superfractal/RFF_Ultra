@@ -1,6 +1,6 @@
 //
 // Modified by Opus 5.5 on 2026-11-22
-// Modified by Gemini 4 Neon on 2026-11-26, 2026-11-27, 2026-11-28
+// Modified by Gemini 4 Neon on 2026-11-26, 2026-11-27, 2026-11-28, 2026-12-04
 //
 
 #include "RFFReferenceBinary.hpp"
@@ -135,8 +135,16 @@ namespace merutilm::rff2 {
             w.put(g.threads);
         }
 
-        bool readGeneralSettings(Reader &r, FrtGeneralSettings &g) {
-            return r.get(g.bailout) && r.get(g.logZoom) && r.get(g.threads);
+        bool readGeneralSettings(Reader &r, FrtGeneralSettings &g, const uint32_t version) {
+            if (version <= 4) {
+                float bailoutF = 0.0f;
+                if (!r.get(bailoutF))
+                    return false;
+                g.bailout = static_cast<double>(bailoutF);
+            } else if (!r.get(g.bailout)) {
+                return false;
+            }
+            return r.get(g.logZoom) && r.get(g.threads);
         }
 
         void writeReferenceSettings(Writer &w, const FrtReferenceSettings &s) {
@@ -211,7 +219,7 @@ namespace merutilm::rff2 {
             FrtReferenceSettings refSettings{};
             fixed_point_complex center;
             std::vector<itt::ref> period;
-            if (!readGeneralSettings(r, generalSettings) || !readReferenceSettings(r, refSettings) ||
+            if (!readGeneralSettings(r, generalSettings, version) || !readReferenceSettings(r, refSettings) ||
                 !r.getComplex(center) || !r.getArray(period) || period.empty())
                 return nullptr;
 
@@ -338,7 +346,7 @@ namespace merutilm::rff2 {
             return std::nullopt;
         }
         uint32_t version = 0;
-        if (!r.get(version) || (version != 3 && version != VERSION)) {
+        if (!r.get(version) || version < 3 || version > VERSION) {
             vkh::logger::log_err("ERROR : Unsupported reference file version");
             return std::nullopt;
         }

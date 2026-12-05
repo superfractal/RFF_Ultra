@@ -1,7 +1,7 @@
 //
 // Created by Merutilm on 2026-05-13.
 // Modified by Opus 5.5 on 2026-11-22
-// Modified by Gemini 4 Neon on 2026-11-24, 2026-11-27, 2026-11-28, 2026-12-02
+// Modified by Gemini 4 Neon on 2026-11-24, 2026-11-27, 2026-11-28, 2026-12-02, 2026-12-04
 //
 
 #pragma once
@@ -240,8 +240,9 @@ namespace merutilm::rff2 {
             const complex<Num> zNext = cursor.get(skip + 1);
             const complex<dex> zNextDex{dex(zNext.re), dex(zNext.im)};
             const dex maxPointNorm = zNextDex.norm() + lSumMag * dex(1.4142135623730951);
-            if (lSumMag * epsilon < rSumMag ||
-                maxPointNorm > dex(static_cast<double>(fractalSettings.general.bailout)))
+            dex bailoutDex(fractalSettings.general.bailout);
+            bailoutDex.normalize();
+            if (lSumMag * epsilon < rSumMag || maxPointNorm > bailoutDex)
                 break;
 
             std::copy_n(termsTemp.begin(), terms.size(), terms.begin());
