@@ -1,4 +1,5 @@
 #!/bin/bash
+# Modified by GPT-6 on 2026-12-24
 
 set -euo pipefail
 cd "$(dirname "$0")" || exit 1
@@ -7,6 +8,8 @@ ROOT_DIR="$PWD"
 EXPORT_DIR="$ROOT_DIR/export"
 
 mkdir -p "$EXPORT_DIR"
+
+python3 package_release.py --check
 
 # Linux x86-64
 cmake -S "$ROOT_DIR" \
@@ -32,11 +35,6 @@ cmake -S "$ROOT_DIR" \
 cmake --build "$EXPORT_DIR/build-windows"
 
 # ZIP packages
-
-
-cp windows_dependency/* bin
-zip -r -FS RFF-windows.zip bin/RFF.exe bin/*.dll res shaders/out
-zip -r -FS RFF-linux.zip bin/RFF res shaders/out
-rm bin/*.dll
+python3 package_release.py
 
 echo "Build and packaging completed."

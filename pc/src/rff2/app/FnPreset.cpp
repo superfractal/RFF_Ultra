@@ -1,5 +1,6 @@
 //
 // Created by Merutilm on 7/14/26.
+// Modified by GPT-6 on 2026-12-23
 //
 
 #include "FnPreset.hpp"
@@ -22,7 +23,8 @@ namespace merutilm::rff2 {
 
 
     void FnPreset::calculation(RFF2 &app) {
-        ImGuiUtils::BeginSettings("Calculation");
+        if (!ImGuiUtils::BeginSettings("Calculation"))
+            return;
         if (ImGuiUtils::BeginPresetExecutor("Approximation")) {
             ImGuiUtils::AddPresetExecutor(app, ClcApproxPresets::UltraFast());
             ImGuiUtils::AddPresetExecutor(app, ClcApproxPresets::Fast());
@@ -51,7 +53,8 @@ namespace merutilm::rff2 {
         ImGuiUtils::EndSettings();
     }
     void FnPreset::render(RFF2 &app) {
-        ImGuiUtils::BeginSettings("Render");
+        if (!ImGuiUtils::BeginSettings("Render"))
+            return;
         if (ImGuiUtils::BeginPresetExecutor("Display")) {
             ImGuiUtils::AddPresetExecutor(app, RndDisplayPresets::Potato());
             ImGuiUtils::AddPresetExecutor(app, RndDisplayPresets::Low());
@@ -82,7 +85,8 @@ namespace merutilm::rff2 {
         }
     }
     void FnPreset::shader(RFF2 &app) {
-        ImGuiUtils::BeginSettings("Shader");
+        if (!ImGuiUtils::BeginSettings("Shader"))
+            return;
         if (ImGuiUtils::BeginPresetExecutor("Palette")) {
             ImGuiUtils::AddPresetExecutor(app, ShdPalettePresets::Classic1());
             ImGuiUtils::AddPresetExecutor(app, ShdPalettePresets::Classic2());

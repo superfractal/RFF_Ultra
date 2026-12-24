@@ -1,5 +1,6 @@
 <!-- Modified by Opus 5.5 on 2026-11-21, 2026-11-22, 2026-11-23. -->
 <!-- Modified by Gemini 4 Neon on 2026-12-01 -->
+<!-- Modified by GPT-6 on 2026-12-24, 2026-12-25 -->
 # Project Overview
 
 **RFF_Ultra** is a modified version of **RFF 2.0** by Merutilm (upstream: `Merutilm/RFF-2.0`, GNU GPL v3),
@@ -39,7 +40,7 @@ Google Colab GPU runtimes (target: **A100**), which have no display.
 
 - Root - `README.md`, `AGENTS.md`, `LICENSE`, `NOTICE`, `THIRD-PARTY-LICENSE`, and Git settings (`.gitignore`, `.gitattributes`, `.gitmodules`). Keep source code and build files out of the root.
 - `pc/` - The desktop app (Windows/Linux GUI): sources, shaders, CMake files, resources, submodules, and build scripts. `pc/` is the CMake source directory (`cmake -S pc ...`).
-- `colab/` - Colab notebooks (planned).
+- `colab/` - The Colab notebook (`RFF_Colab.ipynb`).
 
 **Core (`pc/src/rff2/`):**
 
@@ -47,7 +48,7 @@ Google Colab GPU runtimes (target: **A100**), which have no display.
 - `calc/` - Number types (complex, fixed-point, extended-exponent), math helpers, thread pool.
 - `mb/` - Mandelbrot reference generation, perturbators, minibrot locator (`MB2Locator`).
   `MB2RenderSetup.hpp` holds the view math and render-data setup shared by the GUI and `RFF-headless`; change it there so both stay identical.
-- `headless/` - `RFF-headless` CLI (CPU only for now), built instead of the GUI with `-DRFF_HEADLESS=ON`.
+- `headless/` - `RFF-headless` CLI (CPU or Vulkan GPU), built instead of the GUI with `-DRFF_HEADLESS=ON`.
   GUI defaults (`preset/DefaultSettings`) and the GUI preset list (`preset/PresetCatalog`) are shared C++; the Colab
   notebook must get defaults, presets and validation from `RFF-headless --describe`, never from Python copies.
 - `mrthy/` - Multi-Periodic Approximation tables (`MPA*`) and reference compression (`SRPC*`).
@@ -65,12 +66,14 @@ RFF_Ultra adds a headless mode: `ApplicationCreateInfo::headless` skips GLFW and
 and `Engine::attachHeadlessWindowContext` creates a `WindowContext` with no window or swapchain (`isHeadless()`, `getExtent()`).
 Set `logger::dialogs = false` in headless programs so errors never open a dialog.
 
-**Submodules (`pc/extern/`):** `imgui`, `stb`. They are pinned to the same commits as upstream RFF 2.0.
-Never edit submodule contents in place: changes go to a fork, the gitlink is updated, and
-the commit message says why. Only the pinned commit is recorded in this repository, never the submodule files.
+**Pinned dependencies (pc/extern/)**
 
-- `.gitmodules` keeps upstream's SSH URLs. On a machine without GitHub SSH keys, fetch with
-  `git -c url."https://github.com/".insteadOf="git@github.com:" submodule update --init` instead of editing the URLs.
+The SHA-256 release repository stores the ImGui and stb pins in `pc/cmake/PinnedDependencies.cmake`.
+Keep them in sync with the development gitlinks, which match upstream RFF 2.0.
+Never edit these checkouts in place. Changes go to a fork with an updated pin and a commit message explaining why.
+Only record pinned revisions, never the dependency files.
+
+- Keep `.gitmodules` intact. In the release tree use `cmake -P pc/cmake/PinnedDependencies.cmake` to prefetch both dependencies over HTTPS.
 - `stb_image` comes from the `stb` submodule (`deprecated/stb_image.c` compiled, `stb_image.h` included by
   vulkan-helper). Do not add loose copies of stb files under `pc/extern/`.
 
@@ -86,7 +89,7 @@ the commit message says why. Only the pinned commit is recorded in this reposito
   Do not change floating-point or optimization flags (`pc/cmake/BuildProfiles.cmake`) as a side effect of other work.
 - **Memory:** Array compressors are heavily used — storing billions of iterations in memory is prohibitive. Verify rendering stays crisp, free of pixelation or visual glitches.
 - **Vulkan:** Descriptor sets, push constants, and pipeline layouts must match exactly between the C++ pipeline configurator, the GLSL shaders, and the compiled `.spv` in `pc/shaders/out/`.
-- **Comments:** Keep explanatory comments to a SINGLE line. This does NOT apply to the `// Modified by ...` modification tag. Do NOT modify comments that already exist — this rule applies only to comments you add or write yourself.
+- **Comments:** Keep explanatory comments to a SINGLE line. This does NOT apply to the `// Modified by ...` modification tag.
 - **Header history:** Keep existing `Created by`/`Modified by` entries in one block:
   `//`, `Created by` (only if present), contiguous `Modified by` rows, `//`, one blank line,
   then code. Preserve names and creation text; merge repeated modifier names and sort their
@@ -99,8 +102,13 @@ the commit message says why. Only the pinned commit is recorded in this reposito
 RFF 2.0 is licensed under the GNU General Public License v3 (`LICENSE`). This repository is a modified
 version of it, and every change made here is released under GPL v3 as well.
 
-- **Keep notices intact.** Never remove or alter `LICENSE`, `NOTICE`, `THIRD-PARTY-LICENSE`, upstream
-  copyright/author headers (`Created by Merutilm ...`), or the README's credit to the original author and its "Uses of AI" section.
+- **Preserve existing rights notices.** Leave `LICENSE` unchanged. Preserve existing copyright notices,
+  license terms, permission notices and warranty disclaimers in `NOTICE` and `THIRD-PARTY-LICENSE` verbatim.
+  Keep upstream copyright and author headers (`Created by Merutilm ...`), the README's original author
+  credit and any existing "Uses of AI" section intact.
+- **Maintain attribution records.** You may add new notices and correct or expand credits, citations,
+  source links and implementation paths in `NOTICE` and `THIRD-PARTY-LICENSE` while preserving the
+  rights notices above. Retain credit for all existing contributors and sources.
 - **Compatible code only.** New code must be GPL v3 compatible (for example: GPL-3.0, LGPL-3.0, Apache-2.0,
   MIT, BSD, zlib). Do not add code or assets under GPL-2.0-only, non-commercial, no-derivatives, or
   proprietary terms, or with unknown license.
@@ -123,7 +131,9 @@ version of it, and every change made here is released under GPL v3 as well.
 
 `NOTICE` is the canonical record for third-party components and named algorithms. Keep it in sync
 with source comments whenever shader, palette, noise, hashing, dithering, tone-mapping, or color-space
-code is added or changed.
+code is added or changed. When a companion paper corrects an attribution relevant to the renderer,
+update the corresponding entry in `NOTICE`. Distinguish code used in the renderer from research
+background, comparisons, future work and inputs used only for benchmarks.
 
 - Find the earliest practical original source and its actual license before adapting a distinctive
   formula or constant set. Do not infer the license from a hosting site's default terms.

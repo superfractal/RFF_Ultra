@@ -1,5 +1,6 @@
 # Modified by Opus 5.5 on 2026-11-22, 2026-11-23
 # Modified by Gemini 4 Neon on 2026-11-23, 2026-11-30
+# Modified by GPT-6 on 2026-12-18, 2026-12-21, 2026-12-23
 
 
 if(NOT EXISTS ${CMAKE_SOURCE_DIR}/extern/imgui/imgui.h)
@@ -54,6 +55,7 @@ add_executable(
         ${CMAKE_SOURCE_DIR}/src/rff2/app/FnRender.cpp
         ${CMAKE_SOURCE_DIR}/src/rff2/app/FnShader.cpp
         ${CMAKE_SOURCE_DIR}/src/rff2/app/FnExplore.cpp
+        ${CMAKE_SOURCE_DIR}/src/rff2/app/JuliaNavigator.cpp
         ${RFF_PRESET_SOURCES}
         ${CMAKE_SOURCE_DIR}/src/rff2/app/FnVideo.cpp
         ${CMAKE_SOURCE_DIR}/src/rff2/app/IOUtilities.cpp
@@ -85,5 +87,14 @@ add_executable(
         ${CMAKE_SOURCE_DIR}/src/rff2/vulkan/GPCSmoothZoom.cpp
         ${CMAKE_SOURCE_DIR}/src/rff2/vulkan/GPCResample.cpp
         ${CMAKE_SOURCE_DIR}/src/rff2/mb/MB2Locator.cpp
+        ${CMAKE_SOURCE_DIR}/src/rff2/mb/MB2FastLocator.cpp
+        ${CMAKE_SOURCE_DIR}/src/rff2/mb/JuliaFFT.cpp
         ${CMAKE_SOURCE_DIR}/src/rff2/io/RFFShaderBinary.cpp
 )
+
+# Keep FFT instructions and rounding rules local to the dispatched kernel.
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    set_source_files_properties(src/rff2/mb/JuliaFFT.cpp PROPERTIES
+            COMPILE_OPTIONS "-mavx2;-mfma;-mavx512f;-mavx512dq;-mprefer-vector-width=512;-fno-fast-math;-ffp-contract=off")
+    set_property(SOURCE src/rff2/mb/MB2FastLocator.cpp APPEND PROPERTY COMPILE_DEFINITIONS RFF_JULIA_FFT)
+endif ()

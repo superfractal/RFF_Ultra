@@ -1,6 +1,7 @@
 //
 // Created by Merutilm on 2025-05-14.
 // Modified by Gemini 4 Neon on 2026-11-24, 2026-11-25, 2026-11-26, 2026-11-27, 2026-11-28, 2026-12-04
+// Modified by GPT-6 on 2026-12-23
 //
 
 #include "FnFractal.hpp"
@@ -34,7 +35,8 @@ namespace merutilm::rff2 {
         static double logZoomCache = logZoom;
         static bool locationChanged = false;
 
-        ImGuiUtils::BeginSettings("Reference");
+        if (!ImGuiUtils::BeginSettings("Reference"))
+            return;
 
         ImGui::InputText("Real", &realCache);
         if (ImGui::IsItemDeactivatedAfterEdit()) {
@@ -177,9 +179,12 @@ namespace merutilm::rff2 {
     }
     void FnFractal::iterations(RFF2 &app) {
 
-        ImGuiUtils::BeginSettings("Iterations");
+        if (!ImGuiUtils::BeginSettings("Iterations"))
+            return;
 
         auto &calc = app.getSettings().fractal;
+        automaticIterations(app);
+        absoluteIterationMode(app);
         static std::string maxIterStr;
         maxIterStr = itt::u128tostr(calc.perturb.maxIteration);
         if (ImGui::InputText("Max Iteration", &maxIterStr)) {
@@ -233,64 +238,44 @@ namespace merutilm::rff2 {
     }
     void FnFractal::sa(RFF2 &app) {
 
-        ImGuiUtils::BeginSettings("Series Approximation");
+        if (!ImGuiUtils::BeginSettings("Series Approximation"))
+            return;
 
-        auto &[use, appliedTermsCount, validatedTermsCount, epsilonPower, useTileSa, tileSaDegree, tileSaEpsilonPower] =
-                app.getSettings().fractal.sa;
-        ImGui::Checkbox("Use", &use);
+        auto &sa = app.getSettings().fractal.sa;
+        ImGui::Checkbox("Use", &sa.use);
 
-        if (!use)
+        if (!sa.use)
             ImGui::BeginDisabled();
 
-        if (ImGui::InputScalar("Applied Terms", ImGuiDataType_U16, &appliedTermsCount)) {
-            appliedTermsCount = std::clamp(appliedTermsCount, static_cast<uint16_t>(1), static_cast<uint16_t>(1024));
+        if (ImGui::InputScalar("Applied Terms", ImGuiDataType_U16, &sa.appliedTermsCount)) {
+            sa.appliedTermsCount = std::clamp(sa.appliedTermsCount, static_cast<uint16_t>(1), static_cast<uint16_t>(1024));
         }
         ImGuiUtils::HelpMarker("Set the number of terms to approximate the orbit in the first iteration.");
 
 
-        if (ImGui::InputScalar("Validated Terms Count", ImGuiDataType_U16, &validatedTermsCount)) {
-            validatedTermsCount =
-                    std::clamp(validatedTermsCount, static_cast<uint16_t>(1), static_cast<uint16_t>(1024));
+        if (ImGui::InputScalar("Validated Terms Count", ImGuiDataType_U16, &sa.validatedTermsCount)) {
+            sa.validatedTermsCount =
+                    std::clamp(sa.validatedTermsCount, static_cast<uint16_t>(1), static_cast<uint16_t>(1024));
         }
         ImGuiUtils::HelpMarker(
                 "Set the number of terms for the escape condition when generating the series approximation.");
 
-        ImGui::InputFloat("Precision Level", &epsilonPower);
+        ImGui::InputFloat("Precision Level", &sa.epsilonPower);
         ImGuiUtils::HelpMarker("Useful for glitch reduction. if this value is small,\n"
                                "The fractal will be rendered glitch-less but slow,\n"
                                "and is large, It will be fast, but maybe shown visible glitches.");
 
         FnExplore::regenerateApprox(app);
 
-        if (!use)
-            ImGui::EndDisabled();
-
-        ImGui::Separator();
-        ImGui::Checkbox("Use GPU Tile-Local SA", &useTileSa);
-        ImGuiUtils::HelpMarker(
-                "Computes a per-16x16-tile unit-scaled Series Approximation with 4-corner probe validation on the GPU\n"
-                "to skip shared exterior and interior iterations across smooth valleys and spirals.");
-
-        if (!useTileSa)
-            ImGui::BeginDisabled();
-        if (ImGui::InputScalar("Tile SA Degree", ImGuiDataType_U8, &tileSaDegree)) {
-            tileSaDegree = std::clamp(tileSaDegree, static_cast<uint8_t>(4), static_cast<uint8_t>(12));
-        }
-        ImGuiUtils::HelpMarker("Polynomial degree per 16x16 tile (4 to 12, default: 8).");
-
-        if (ImGui::InputFloat("Tile SA Precision Level", &tileSaEpsilonPower)) {
-            tileSaEpsilonPower = std::clamp(tileSaEpsilonPower, -12.f, -2.f);
-        }
-        ImGuiUtils::HelpMarker("Relative 4-corner validation tolerance 10^value (-12 to -2, default: -5).\n"
-                               "More negative values are stricter; less negative values skip further.");
-        if (!useTileSa)
+        if (!sa.use)
             ImGui::EndDisabled();
 
         ImGuiUtils::EndSettings();
     }
     void FnFractal::mpa(RFF2 &app) {
 
-        ImGuiUtils::BeginSettings("MP-Approximation");
+        if (!ImGuiUtils::BeginSettings("MP-Approximation"))
+            return;
         auto &[minSkipReference, maxMultiplierBetweenLevel, epsilonPower, useAt] =
                 app.getSettings().fractal.mpa;
 

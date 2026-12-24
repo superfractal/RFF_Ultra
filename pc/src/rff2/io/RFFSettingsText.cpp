@@ -1,6 +1,7 @@
 //
 // Modified by Opus 5.5 on 2026-11-22, 2026-11-23
 // Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-26, 2026-11-28, 2026-11-30, 2026-12-01, 2026-12-04
+// Modified by GPT-6 on 2026-12-24
 //
 
 #include "RFFSettingsText.hpp"
@@ -10,6 +11,7 @@
 #include <format>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
@@ -114,9 +116,6 @@ namespace merutilm::rff2 {
                     field("fractal.sa.applied_terms_count", frt.sa.appliedTermsCount),
                     field("fractal.sa.validated_terms_count", frt.sa.validatedTermsCount),
                     field("fractal.sa.epsilon_power", frt.sa.epsilonPower),
-                    field("fractal.sa.use_tile_sa", frt.sa.useTileSa),
-                    field("fractal.sa.tile_sa_degree", frt.sa.tileSaDegree),
-                    field("fractal.sa.tile_sa_epsilon_power", frt.sa.tileSaEpsilonPower),
                     field("fractal.mpa.min_skip_reference", frt.mpa.minSkipReference),
                     field("fractal.mpa.max_multiplier_between_level", frt.mpa.maxMultiplierBetweenLevel),
                     field("fractal.mpa.epsilon_power", frt.mpa.epsilonPower),
@@ -194,9 +193,20 @@ namespace merutilm::rff2 {
             std::string key = f.key;
             fields.emplace(std::move(key), std::move(f));
         }
+        // Validate retired version 9 fields on import only, even when the version follows the settings.
+        bool legacyEnabled = false;
+        uint8_t legacyDegree = 0;
+        float legacyEpsilon = 0;
+        const Field legacyFields[] = {
+                field("fractal.sa.use_tile_sa", legacyEnabled),
+                field("fractal.sa.tile_sa_degree", legacyDegree),
+                field("fractal.sa.tile_sa_epsilon_power", legacyEpsilon),
+        };
+        for (const auto &f: legacyFields)
+            fields.emplace(f.key, f);
         std::unordered_map<std::string, uint32_t> seen;
         bool formatSeen = false;
-        bool versionSeen = false;
+        uint32_t version = 0;
 
         std::string line;
         uint32_t lineNumber = 0;
@@ -222,13 +232,15 @@ namespace merutilm::rff2 {
                 continue;
             }
             if (key == "version") {
-                uint32_t version = 0;
+                if (version != 0) {
+                    error = std::format("line {}: duplicate key 'version'", lineNumber);
+                    return std::nullopt;
+                }
                 const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), version);
-                if (ec != std::errc() || ptr != value.data() + value.size() || version != VERSION) {
+                if (ec != std::errc() || ptr != value.data() + value.size() || (version != 9 && version != VERSION)) {
                     error = std::format("line {}: unsupported settings version '{}'", lineNumber, value);
                     return std::nullopt;
                 }
-                versionSeen = true;
                 continue;
             }
 
@@ -247,9 +259,18 @@ namespace merutilm::rff2 {
             }
         }
 
-        if (!formatSeen || !versionSeen) {
+        if (!formatSeen || version == 0) {
             error = "missing 'format' or 'version' line";
             return std::nullopt;
+        }
+        if (version != 9) {
+            for (const auto &f: legacyFields) {
+                if (seen.contains(f.key)) {
+                    error = std::format("unknown key '{}'", f.key);
+                    return std::nullopt;
+                }
+                fields.erase(f.key);
+            }
         }
         for (const auto &[key, f]: fields) {
             if (!seen.contains(key)) {
@@ -257,6 +278,8 @@ namespace merutilm::rff2 {
                 return std::nullopt;
             }
         }
+        if (legacyEnabled)
+            std::clog << "Warning: Tile SA was removed. Ignoring its version 9 settings.\n";
         return result;
     }
 } // namespace merutilm::rff2

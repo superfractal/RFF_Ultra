@@ -1,6 +1,7 @@
 //
 // Created by Merutilm on 2025-06-08.
 // Modified by Gemini 4 Neon on 2026-11-28
+// Modified by GPT-6 on 2026-12-23
 //
 
 #include "FnVideo.hpp"
@@ -22,7 +23,8 @@ namespace merutilm::rff2 {
 
     void FnVideo::dataSettings(RFF2 &app) {
 
-        ImGuiUtils::BeginSettings("Data Settings");
+        if (!ImGuiUtils::BeginSettings("Data Settings"))
+            return;
         auto &[defaultZoomIncrement, isStatic] = app.getSettings().video.data;
 
         if (ImGui::InputDouble("Default Zoom Increment", &defaultZoomIncrement)) {
@@ -38,7 +40,8 @@ namespace merutilm::rff2 {
     }
     void FnVideo::animationSettings(RFF2 &app) {
 
-        ImGuiUtils::BeginSettings("Animation Settings");
+        if (!ImGuiUtils::BeginSettings("Animation Settings"))
+            return;
         auto &[overZoom, showText, mps] = app.getSettings().video.animation;
         ImGui::InputFloat("Over Zoom", &overZoom);
         ImGuiUtils::HelpMarker("Zoom the final video data.");
@@ -52,7 +55,8 @@ namespace merutilm::rff2 {
     }
     void FnVideo::exportSettings(RFF2 &app) {
 
-        ImGuiUtils::BeginSettings("Export Settings");
+        if (!ImGuiUtils::BeginSettings("Export Settings"))
+            return;
         auto &[fps, bitrate] = app.getSettings().video.exportation;
         ImGui::InputFloat("FPS", &fps);
         ImGuiUtils::HelpMarker("Set the fps of the video to export.");

@@ -2,6 +2,7 @@
 // Created by Merutilm on 2025-08-08.
 // Modified by Opus 5.5 on 2026-11-23
 // Modified by Gemini 4 Neon on 2026-11-25, 2026-11-26, 2026-11-28, 2026-12-04
+// Modified by GPT-6 on 2026-12-24
 //
 
 // Moved from RFF2::genDefaultSettings so the GUI and RFF-headless share the same defaults.
@@ -49,10 +50,7 @@ namespace merutilm::rff2 {
                                         .sa = {.use = false,
                                                .appliedTermsCount = 8,
                                                .validatedTermsCount = 1,
-                                               .epsilonPower = -5,
-                                               .useTileSa = false,
-                                               .tileSaDegree = 8,
-                                               .tileSaEpsilonPower = -5.0f},
+                                               .epsilonPower = -5},
                                         .mpa = ClcApproxPresets::UltraFast().genMPA(),
                                         .perturb = {.maxIteration = 300,
                                                     .smoothIteration = true,
@@ -103,10 +101,7 @@ namespace merutilm::rff2 {
                                         .sa = {.use = false,
                                                .appliedTermsCount = 8,
                                                .validatedTermsCount = 1,
-                                               .epsilonPower = -5,
-                                               .useTileSa = false,
-                                               .tileSaDegree = 8,
-                                               .tileSaEpsilonPower = -5.0f},
+                                               .epsilonPower = -5},
                                         .mpa = ClcApproxPresets::UltraFast().genMPA(),
                                         .perturb = {.maxIteration = 300,
                                                     .smoothIteration = true,

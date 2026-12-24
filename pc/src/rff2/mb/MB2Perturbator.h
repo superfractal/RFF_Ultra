@@ -1,6 +1,7 @@
 //
 // Created by Merutilm on 2025-05-18.
 // Modified by Gemini 4 Neon on 2026-11-24, 2026-11-27, 2026-11-28, 2026-12-02, 2026-12-04
+// Modified by GPT-6 on 2026-12-23
 //
 
 #pragma once
@@ -28,6 +29,7 @@ namespace merutilm::rff2 {
         complex<dex> off = complex<dex>::ZERO;
         bool zoomedOutMpaGuard = false;
         bool bypassMpa = false;
+        bool boundedTipRow = false;
 
     protected:
         const FrtGeneralSettings &generalSettings;
@@ -45,6 +47,13 @@ namespace merutilm::rff2 {
             mpaSettings(mpaSettings), ptbSettings(ptbSettings), seriesApproximationData(seriesApproximationData) {}
 
         ~MB2PerturbatorBase() override = default;
+
+        void updateTipRow(const fixed_point_complex &viewCenter, const dex viewRadius) {
+            // For a view centered exactly at -2 with radius <= 2, its right half on the real axis lies in [-2, 0].
+            boundedTipRow = ptbSettings.interiorDetectRadiusPower > 0 && !ptbSettings.absoluteIterationMode &&
+                            generalSettings.bailout >= 2.0 && viewRadius <= dex(2.0) &&
+                            viewCenter.imag.size == 0 && viewCenter.real.compare(-2) == 0;
+        }
 
         [[nodiscard]] virtual itt::IterDD iterate(const complex<dex> &dc) const noexcept = 0;
 
@@ -66,7 +75,9 @@ namespace merutilm::rff2 {
                                 const MB2Reference<Num> &reference, const MPATable<Num> &table) :
             MB2PerturbatorBase(state, dcMax, generalSettings, saSettings, mpaSettings, ptbSettings,
                                seriesApproximationData),
-            reference(reference), table(table) {}
+            reference(reference), table(table) {
+            updateTipRow(reference.refSettings.center, dcMax);
+        }
 
         ~MB2Perturbator() override = default;
 
@@ -223,6 +234,10 @@ namespace merutilm::rff2 {
         [[nodiscard]] itt::IterDD iterate(const complex<dex> &dc) const noexcept override {
             if (state.interruptRequested())
                 return itt::IterDD{};
+
+            // Test the view-relative offset before adding the reference offset or narrowing the exponent.
+            if (boundedTipRow && dc.im.is_zero() && dc.re.mantissa >= 0.0)
+                return itt::IterDD::fromU128(ptbSettings.maxIteration);
 
             // field reference
             const auto dc0 = static_cast<complex<Num>>(dc + off);

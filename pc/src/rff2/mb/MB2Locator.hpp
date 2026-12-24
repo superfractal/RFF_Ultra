@@ -3,6 +3,7 @@
 // Sensitivity-Tapered Multiple Shooting (STMS) Algorithm by GPT-6 Astra on 2026-09-10
 // Re-Implemented by Merutilm on 2026-09-13
 // Modified by Gemini 4 Neon on 2026-11-27
+// Modified by GPT-6 on 2026-12-18, 2026-12-19
 //
 
 #pragma once
@@ -14,6 +15,7 @@ namespace merutilm::rff2 {
     struct MB2LocateResult {
         fixed_point_complex center;
         double logZoom{};
+        itt::ref estimatedPeriod{}; // Zero for the standard locator.
     };
 
     struct BlockResult {
@@ -53,7 +55,7 @@ namespace merutilm::rff2 {
         explicit MB2Locator(const ParallelRenderState &state, const MB2RenderDataBase &data, const ExpLocatorSettings &locSettings,
                             FnListeners::FnLocatingMB2W &&fnLocatingMB2W);
 
-        std::optional<MB2LocateResult> locate();
+        std::optional<MB2LocateResult> locate(double viewWidth = 1280., double viewHeight = 720.);
 
         static fixed_point_complex calcCenterOffset(const MB2ReferenceBase &reference);
 
@@ -94,5 +96,8 @@ namespace merutilm::rff2 {
         static bool shouldAbort(const ParallelRenderState &state, const std::vector<PartitionStatus> &status);
 
         std::optional<MB2LocateResult> locateWithReturnMap();
+        std::optional<MB2LocateResult> refine(fixed_point_complex dc);
+        std::optional<MB2LocateResult> locateExtended(double viewWidth, double viewHeight);
+        std::optional<MB2LocateResult> estimateCenter(double viewWidth, double viewHeight);
     };
 } // namespace merutilm::rff2

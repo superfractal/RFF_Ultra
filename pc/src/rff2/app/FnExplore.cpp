@@ -1,10 +1,13 @@
 //
 // Created by Merutilm on 2025-05-16.
 // Modified by Gemini 4 Neon on 2026-11-23, 2026-11-26, 2026-11-28
+// Modified by GPT-6 on 2026-12-18, 2026-12-19, 2026-12-21, 2026-12-23, 2026-12-24
 //
 
 #include "FnExplore.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <format>
 
 #include <cassert>
@@ -17,7 +20,8 @@ namespace merutilm::rff2 {
 
 
     void FnExplore::recompute(RFF2 &app) {
-        if (ImGui::Button("Recompute", ImVec2(-FLT_MIN, 0))) {
+        const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * .5f;
+        if (ImGui::Button("Recompute", {half, 0})) {
             return app.getRequests().requestRecompute();
         }
     }
@@ -112,11 +116,12 @@ namespace merutilm::rff2 {
         if (!settings.fractal.reference.reuse && ImGui::Button("Locate Centered Reference", ImVec2(-FLT_MIN, 0))) {
             ParallelRenderState &state = app.getState();
 
-            state.createThread([&app, data, &settings] {
+            auto options = settings.explore.locator;
+            options.fastEstimate = false;
+            state.createThread([&app, data, &settings, options] {
                 const double startTime = app.rootWindowContext->getWindow()->getTime();
 
-                MB2Locator locator(app.getState(), *data, settings.explore.locator,
-                                   app.getFnFindingMBCenter(startTime));
+                MB2Locator locator(app.getState(), *data, options, app.getFnFindingMBCenter(startTime));
                 const std::optional<MB2LocateResult> result = locator.locate();
                 if (result == std::nullopt)
                     return;
@@ -144,20 +149,48 @@ namespace merutilm::rff2 {
 
         Settings &settings = app.getSettings();
         const MB2RenderDataBase *data = app.getCurrentRenderData();
-        const bool disabled = !data || !data->getReference();
-        if (disabled)
-            ImGui::BeginDisabled();
+        if (!settings.fractal.reference.reuse && ImGuiUtils::SectionHeader("Minibrot")) {
 
-        if (!settings.fractal.reference.reuse) {
-            ImGui::Separator();
-
-            ImGui::Checkbox("Burst-locate", &settings.explore.locator.burst);
+            auto &explore = settings.explore;
+            auto &options = explore.locator;
+            ImGui::Checkbox("Fast estimate", &options.fastEstimate);
+            ImGuiUtils::HelpMarker("Reuse the displayed orbit to estimate the center and zoom.\n"
+                                   "Search within 30% of the view width and height from the center.\n"
+                                   "A nearby minibrot can have a different period.\n"
+                                   "If the first correction is out of range, the search can extend the orbit without a step limit.\n"
+                                   "Refining that period with STMS may take several seconds or longer.\n"
+                                   "Unsupported views and failed checks use the standard locator.");
+            ImGui::Checkbox(options.fastEstimate ? "Burst-locate (fallback)###Burst-locate" : "Burst-locate###Burst-locate",
+                            &options.burst);
             ImGuiUtils::HelpMarker("It significantly increases locate speed at the expense of stability.");
 
+            ImGui::Checkbox("Custom Locate Zoom", &explore.useLocateZoomFactor);
+            ImGuiUtils::HelpMarker("Keep the located center and choose how far to zoom.\n"
+                                   "1.0 keeps the current Log Zoom. 2.0 uses the full minibrot zoom.\n"
+                                   "1.5 stops halfway. From Log Zoom 100 to 200, it stops at 150.\n"
+                                   "Use the slider or type a value from 1.0 to 2.0 below it.");
+            if (explore.useLocateZoomFactor) {
+                constexpr double start = 1.0, end = 2.0;
+                ImGui::SetNextItemWidth(-FLT_MIN);
+                ImGui::SliderScalar("##LocateZoom", ImGuiDataType_Double, &explore.locateZoomFactor, &start, &end,
+                                    "Zoom position  %.3f", ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7.0f);
+                if (ImGui::InputDouble("##LocateZoomValue", &explore.locateZoomFactor, 0., 0., "%.12g"))
+                    explore.locateZoomFactor = std::clamp(explore.locateZoomFactor, start, end);
+                ImGui::SameLine();
+                ImGui::Text("%.1f%% to minibrot", (explore.locateZoomFactor - start) * 100.);
+            }
+
+            ImGui::BeginDisabled(!data || !data->getReference());
             if (ImGui::Button("Locate Minibrot", ImVec2(-FLT_MIN, 0))) {
 
                 app.getState().cancel();
-                app.getState().createThread([&app, data, &settings] {
+                const double startZoom = settings.fractal.general.logZoom;
+                const double progress = explore.useLocateZoomFactor ? explore.locateZoomFactor - 1.0 : 1.0;
+                const double clarity = settings.render.display.clarityMultiplier;
+                const double viewWidth = app.calcIterationBufferWidth(settings) / clarity;
+                const double viewHeight = app.calcIterationBufferHeight(settings) / clarity;
+                app.getState().createThread([&app, data, &settings, options, viewWidth, viewHeight, startZoom, progress] {
                     const auto ref = data->getReference();
 
                     if (ref == nullptr) {
@@ -167,27 +200,49 @@ namespace merutilm::rff2 {
 
                     const double startTime = app.rootWindowContext->getWindow()->getTime();
 
-                    MB2Locator locator(app.getState(), *data, settings.explore.locator,
-                                       app.getFnFindingMBCenter(startTime));
-                    const std::optional<MB2LocateResult> result = locator.locate();
+                    MB2Locator locator(app.getState(), *data, options, app.getFnFindingMBCenter(startTime));
+                    const std::optional<MB2LocateResult> result = locator.locate(viewWidth, viewHeight);
 
-                    if (result == std::nullopt) {
+                    if (!result || app.getState().interruptRequested()) {
                         vkh::logger::log("Locate Minibrot Cancelled.");
                         return;
                     }
 
                     settings.fractal.reference.center = result->center;
-                    settings.fractal.general.logZoom = result->logZoom;
+                    settings.fractal.general.logZoom = progress == 1.0 ? result->logZoom
+                                                                      : std::lerp(startZoom, result->logZoom, progress);
                     app.getRequests().requestRecompute();
                 });
             }
-        }
-        if (disabled)
             ImGui::EndDisabled();
+        }
+    }
+
+    void FnExplore::advancedPrecision(RFF2 &app) {
+        auto &options = app.getSettings().explore.locator;
+        auto input = [](const char *label, int &digits, const char *help) {
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7.f);
+            if (ImGui::InputInt(label, &digits, 1, 32))
+                digits = std::clamp(digits, 0, ExpLocatorSettings::MAX_EXTRA_DIGITS);
+            ImGuiUtils::HelpMarker(help);
+        };
+
+        ImGui::TextDisabled("Extra decimal digits (0-%d)", ExpLocatorSettings::MAX_EXTRA_DIGITS);
+        input("AOML", options.aomlExtraDigits,
+              "Refine the center returned by Fast estimate. Long periods can take longer.\n"
+              "The standard locator keeps its usual precision.");
+        input("JGMN", options.jgmnExtraDigits,
+              "Increase precision for the initial center, Next fold and minibrot searches.\n"
+              "Set this before opening Julia Navigator.");
+        input("J-PRO", options.jproExtraDigits,
+              "Increase precision for predicting parallel reference intervals.\n"
+              "Set this before opening Julia Navigator. Requires a J-PRO plan.");
+        if (ImGui::Button("Reset extra digits", ImVec2(-FLT_MIN, 0)))
+            options.aomlExtraDigits = options.jgmnExtraDigits = options.jproExtraDigits = 0;
     }
 
     void FnExplore::periodPredictor(RFF2 &app) {
-        ImGuiUtils::BeginSettings("Minibrot Period Predictor");
+        ImGui::PushID("Minibrot Period Predictor");
 
         auto &pred = app.getSettings().explore.periodPredictor;
         const MB2RenderDataBase *data = app.getCurrentRenderData();
@@ -300,7 +355,7 @@ namespace merutilm::rff2 {
         if (!canApplyZoom)
             ImGui::EndDisabled();
 
-        ImGuiUtils::EndSettings();
+        ImGui::PopID();
     }
 
 } // namespace merutilm::rff2

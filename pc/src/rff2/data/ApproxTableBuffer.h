@@ -1,6 +1,7 @@
 //
 // Created by Merutilm on 2025-05-23.
 // Modified by Opus 5.5 on 2026-11-22
+// Modified by GPT-6 on 2026-12-24
 //
 
 #pragma once
@@ -30,7 +31,7 @@ namespace merutilm::rff2 {
 
         }
 
-        // CPU-only table for the headless CLI, which has no Vulkan device.
+        // Headless CPU rendering uses this table without creating a Vulkan device.
         explicit ApproxTableBuffer(std::nullptr_t) : mpaTable(nullptr), flattenIndexMapper(nullptr) {}
 
         ApproxTableBuffer(const ApproxTableBuffer &) = delete;

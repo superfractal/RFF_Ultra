@@ -2,6 +2,7 @@
 // Created by Merutilm on 2025-08-08.
 // Modified by Opus 5.5 on 2026-11-22
 // Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-26, 2026-11-27, 2026-11-28, 2026-11-30
+// Modified by GPT-6 on 2026-12-23, 2026-12-24
 //
 
 #pragma once
@@ -310,7 +311,7 @@ namespace merutilm::rff2 {
                         typedRef->longestPeriod(), static_cast<complex<Num>>(renderData->getPerturbator()->off),
                         s.fractal.perturb.maxIteration, renderData->getPerturbator()->dcMax,
                         mpaInfo, atInfo, tableData, mapperData, commandPool,
-                        renderData->getPerturbator()->zoomedOutMpaGuard);
+                        renderData->getPerturbator()->zoomedOutMpaGuard, renderData->getPerturbator()->boundedTipRow);
 
         // preparing render meta scope
 
@@ -459,10 +460,6 @@ namespace merutilm::rff2 {
                                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                                                activeCtrlCtx.buffer, 0, activeCtrlCtx.bufferSize,
                                                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-                }
-
-                if (mode == 0u && target->isTileSaEnabled()) {
-                    target->cmdDispatchTileSA(cbh, 0);
                 }
 
                 // Launch bounded persistent workers that dynamically refill per subgroup (Aila & Laine, HPG 2009; Tzeng et al., HPG 2010).

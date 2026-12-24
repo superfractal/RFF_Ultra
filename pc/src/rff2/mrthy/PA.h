@@ -1,6 +1,7 @@
 //
 // Created by Merutilm on 2025-05-18.
 // Modified by Gemini 4 Neon on 2026-11-27
+// Modified by GPT-6 on 2026-12-24
 //
 
 #pragma once
@@ -18,9 +19,7 @@ namespace merutilm::rff2 {
 
         static const PA IDENTITY;
 
-        // For Num = float, the data members occupy 28 bytes.
-        // With 8-byte alignment, sizeof(PA<float>) is 32 bytes due to 4 bytes of tail padding.
-        // No explicit padding member is required.
+        // PA<float> has 36 bytes of members and 4 bytes of implicit tail padding for an 8-byte aligned stride of 40 bytes.
 
 
         explicit constexpr PA() : PA(0, complex<Num>::ONE, complex<Num>::ZERO, Num(0)) {};

@@ -1,6 +1,7 @@
 //
 // Created by Merutilm on 11/8/26.
 // Modified by Gemini 4 Neon on 2026-11-26, 2026-11-27, 2026-11-28, 2026-12-02, 2026-12-04
+// Modified by GPT-6 on 2026-12-23
 //
 
 #pragma once
@@ -10,6 +11,7 @@
 #include <limits>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include "../app/FnListeners.hpp"
 #include "../calc/dd_dex.hpp"
 #include "../calc/series_compose.hpp"
@@ -21,6 +23,7 @@
 #include "../settings/FrtGeneralSettings.hpp"
 #include "../settings/FrtReferenceSettings.hpp"
 #include "MB2ReferenceGenerationResult.hpp"
+#include "JuliaReference.hpp"
 #include "RFFResult.hpp"
 #include "ReferenceCheckpoint.hpp"
 
@@ -38,6 +41,15 @@ namespace merutilm::rff2 {
          */
         PM1I
     };
+
+    // For c = ±i the critical orbit is 0, c, -1+c, -c, -1+c, ...
+    inline std::pair<int32_t, int32_t> imaginaryUnitOrbit(itt::ref index, int32_t sign) {
+        if (index == 0)
+            return {0, 0};
+        if (index == 1)
+            return {0, sign};
+        return (index & 1u) ? std::pair{0, -sign} : std::pair{-1, sign};
+    }
 
     template<Number Num, FnListeners::FnRefCalc FnRefCalc>
     class MB2ReferenceGenerator {
@@ -88,6 +100,7 @@ namespace merutilm::rff2 {
         // processing value
         std::unique_ptr<op_thread_pool> sqrTp =
                 refSettings.useParallelRefCalculation ? std::make_unique<op_thread_pool>() : nullptr;
+        std::unique_ptr<JuliaReferenceSession> juliaSession;
         itt::ref refIteration = 0;
         itt::ref lastCheckpointIter = 0;
         std::array<fixed_point_decimal, fixed_point_complex::TEMPS_COUNT> temps{};
@@ -141,7 +154,7 @@ namespace merutilm::rff2 {
                                        int64_t targetExp2div64);
         static void swapFixedPointComplex(fixed_point_complex &a, fixed_point_complex &b) noexcept;
 
-        void syncReference();
+        void syncReference(const JuliaProjection *projection = nullptr);
 
         void updatePrecision(int32_t &prevExp2div64);
 
@@ -412,35 +425,42 @@ namespace merutilm::rff2 {
         dcMax(std::move(dcMax)), fnRefCalc(std::move(fnRefCalc)) {}
 
     template<Number Num, FnListeners::FnRefCalc FnRefCalc>
-    void MB2ReferenceGenerator<Num, FnRefCalc>::syncReference() {
-
-        const auto &[refSyncInterval, refSyncRadiusPower] = refSettings.sync;
-        if (refSyncRadiusPower == 0 || refSyncInterval <= 1) {
+    void MB2ReferenceGenerator<Num, FnRefCalc>::syncReference(const JuliaProjection *projection) {
+        auto exportPoint = [&] {
+            if constexpr (std::is_same_v<Num, dex>) {
+                if (projection) {
+                    z0 = projection->high;
+                    z0Lo = projection->low;
+                    return;
+                }
+            }
             if constexpr (USE_HIGH_PREC_LO) {
                 z.real.export_with_lo<Num>(z0.re, z0Lo.re);
                 z.imag.export_with_lo<Num>(z0.im, z0Lo.im);
             } else {
                 z0 = static_cast<complex<Num>>(z);
             }
+        };
+
+        const auto &[refSyncInterval, refSyncRadiusPower] = refSettings.sync;
+        if (refSyncRadiusPower == 0 || refSyncInterval <= 1) {
+            exportPoint();
         } else {
             const complex<Num> next = z0 * z0 + c0;
             const Num radius2 = next.norm_sqr();
 
 
             if (radius2 < refSyncRadius2 || refIteration % refSyncInterval == 0) {
-                if constexpr (USE_HIGH_PREC_LO) {
-                    z.real.export_with_lo<Num>(z0.re, z0Lo.re);
-                    z.imag.export_with_lo<Num>(z0.im, z0Lo.im);
-                } else {
-                    z0 = static_cast<complex<Num>>(z);
-                }
+                exportPoint();
             } else {
                 z0 = next.try_normalized_value();
                 if constexpr (USE_HIGH_PREC_LO) {
                     // Store exact GMP residual (z - z0) in z0Lo so 106-bit MPA/AT stays exact without altering z0.
                     if constexpr (std::is_same_v<Num, dex>) {
-                        const dd_dex diffRe = dd_dex::fromFpd(z.real) - dd_dex::fromDex(z0.re);
-                        const dd_dex diffIm = dd_dex::fromFpd(z.imag) - dd_dex::fromDex(z0.im);
+                        const dd_dex diffRe = (projection ? dd_dex::fromDexWithLo(projection->high.re, projection->low.re)
+                                                        : dd_dex::fromFpd(z.real)) - dd_dex::fromDex(z0.re);
+                        const dd_dex diffIm = (projection ? dd_dex::fromDexWithLo(projection->high.im, projection->low.im)
+                                                        : dd_dex::fromFpd(z.imag)) - dd_dex::fromDex(z0.im);
                         const int64_t shRe = diffRe.exp2 - z0.re.exp2;
                         const int64_t shIm = diffIm.exp2 - z0.im.exp2;
                         z0Lo = {diffRe.isZero() || shRe <= -1074 || shRe >= 1020
@@ -463,7 +483,8 @@ namespace merutilm::rff2 {
         const int32_t currentExp10 = std::min(-1, exp10 + static_cast<int>(rff_math::log10Approx(fzgAn.max())));
         const int32_t exp2div64 = fixed_point_decimal::exp10_to_exp2div64(currentExp10);
         if (prevExp2div64 != exp2div64) {
-            z.set_exp10(currentExp10);
+            if (!juliaSession || !juliaSession->pending())
+                z.set_exp10(currentExp10);
             c = cOrig;
             c.set_exp10(currentExp10);
             for (auto &temp: temps) {
@@ -517,6 +538,8 @@ namespace merutilm::rff2 {
     }
     template<Number Num, FnListeners::FnRefCalc FnRefCalc>
     void MB2ReferenceGenerator<Num, FnRefCalc>::placeCheckpoint() {
+        if (juliaSession)
+            juliaSession->settle(z);
         checkpoints.emplace_back(z, refIteration, fzgAnPartition);
         fzgAnPartition = complex<dex>::ONE;
         lastCheckpointIter = refIteration;
@@ -556,51 +579,42 @@ namespace merutilm::rff2 {
             case NONE:
                 // single-threaded for this method
                 updatePrecision(prevExp2div64);
+                if constexpr (std::is_same_v<Num, dex>) {
+                    if (juliaSession) {
+                        JuliaProjection out;
+                        if (juliaSession->step(refIteration, z, c, out)) {
+                            syncReference(&out);
+                            break;
+                        }
+                        if (juliaSession->trySquare(z)) {
+                            fixed_point_complex::add(z, z, c);
+                            syncReference();
+                            break;
+                        }
+                    }
+                }
                 applyFormula();
                 syncReference();
                 break;
             case M2: {
-
-                const bool shouldApplyZForCheckpoint =
-                        refIteration % refSettings.partitionSize == refSettings.partitionSize - 1;
-
-                z.set_exp10(-1);
+                // The final checkpoint can be saved between partition boundaries.
                 if (refIteration == 0) {
-                    if (shouldApplyZForCheckpoint)
-                        z.real.set(2, true);
+                    z.set_exp10(-1);
+                    z.real.set(-2, true);
                     z0 = complex<Num>(Num(-2), Num(0));
                 } else if (refIteration == 1) {
-                    if (shouldApplyZForCheckpoint)
-                        z.real.neg();
+                    z.real.set(2, true);
                     z0 = complex<Num>(Num(2), Num(0));
                 }
                 break;
             }
             case PM1I: {
-
-                const bool shouldApplyZForCheckpoint =
-                        refIteration % refSettings.partitionSize == refSettings.partitionSize - 1;
-                z.set_exp10(-1);
-                int32_t sgn = c.imag.sgn();
-                if (refIteration == 0) {
-                    if (shouldApplyZForCheckpoint) {
-                        z.real.set(0, true);
-                        z.imag.set(sgn, true);
-                    }
-                    z0 = complex<Num>(Num(0), Num(sgn));
-                } else if (refIteration & 1u) {
-                    if (shouldApplyZForCheckpoint) {
-                        z.real.set(-1, false);
-                        z.imag.set(sgn, false);
-                    }
-                    z0 = complex<Num>(Num(-1), Num(sgn));
-                } else {
-                    if (shouldApplyZForCheckpoint) {
-                        z.real.set(0, false);
-                        z.imag.set(-sgn, false);
-                    }
-                    z0 = complex<Num>(Num(0), Num(-sgn));
-                }
+                if (refIteration == 0)
+                    z.set_exp10(-1);
+                const auto [re, im] = imaginaryUnitOrbit(refIteration + 1, c.imag.sgn());
+                z.real.set(re, true);
+                z.imag.set(im, true);
+                z0 = complex<Num>(Num(re), Num(im));
                 break;
             }
         }
@@ -2190,6 +2204,13 @@ namespace merutilm::rff2 {
         auto fn = std::forward<FnRefCalc>(fnRefCalc);
         const SpecialCenterType specialCenterType = resolveSpecialCenterType();
         const bool useRm = refSettings.useReturnMapSkip && specialCenterType == SpecialCenterType::NONE;
+        if constexpr (std::is_same_v<Num, dex>) {
+            if (refSettings.juliaPlan && !useRm && !refSettings.useFixedPrecision &&
+                specialCenterType == SpecialCenterType::NONE && generalSettings.threads >= 3) {
+                juliaSession = refSettings.juliaPlan->start(cOrig, exp10, generalSettings.logZoom,
+                        generalSettings.threads, refSettings.partitionSize, state.stopToken());
+            }
+        }
         if (useRm) {
             rmHistoryDex.push_back(complex<dex>::ZERO);
         }
@@ -2197,7 +2218,7 @@ namespace merutilm::rff2 {
 
 
         for (refIteration = 0;;) {
-            if (refIteration % Constants::Fractal::HOTPATH_INTERRUPT_CHECK_INTERVAL == 0 &&
+            if ((juliaSession || refIteration % Constants::Fractal::HOTPATH_INTERRUPT_CHECK_INTERVAL == 0) &&
                 state.interruptRequested()) {
                 return RFFResult::TERMINATED;
             }
@@ -2317,6 +2338,10 @@ namespace merutilm::rff2 {
         }
 
         periodArray.push_back(refIteration);
+        if (juliaSession) {
+            juliaSession->settle(z);
+            juliaSession.reset();
+        }
         checkpoints.emplace_back(z, refIteration, fzgAnPartition);
 
         std::vector<complex<double>> compressedArrayLo{};

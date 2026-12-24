@@ -1,4 +1,8 @@
+//
 // Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-27, 2026-12-02, 2026-12-04
+// Modified by GPT-6 on 2026-12-24
+//
+
 #include <dex.glsl>
 #include <mpa.glsl>
 #include <uint128.glsl>
@@ -91,29 +95,5 @@ layout (std430, set = DESC_RENDER_META, binding = 8) readonly buffer ATMeta {
     DoubleComplex inv_z_coeff_lo;
     DoubleComplex ref_c_lo;
 } at_meta;
-
-struct TileSAHeader {
-    uint enabled;
-    uint degree;
-    uint tiles_x;
-    uint tiles_y;
-    float eps;
-    uint max_steps;
-    uint _pad0;
-    uint _pad1;
-};
-
-struct DoubleTileSAEntry {
-    uint64_t skip_iter;
-    uint64_t skip_ref_iter;
-    DoubleComplex dz_mid;
-    Dex scale_s;
-    DoubleComplex tb[12];
-};
-
-layout (std430, set = DESC_RENDER_META, binding = 9) buffer TileSAMeta {
-    TileSAHeader header;
-    DoubleTileSAEntry entries[];
-} tile_sa;
 
 #endif

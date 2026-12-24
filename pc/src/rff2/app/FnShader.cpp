@@ -1,5 +1,6 @@
 //
 // Created by Merutilm on 2025-05-16.
+// Modified by GPT-6 on 2026-12-23
 //
 
 #include "FnShader.hpp"
@@ -11,22 +12,10 @@
 
 namespace merutilm::rff2 {
 
-    void FnShader::palette(RFF2 &app) {
-
-        ImGuiUtils::BeginSettings("Palette");
-
-        auto &[colors, interiorColor, iterationColoring, singleIterationColoring, iterationInterval, offsetRatio,
-               animationSpeed] = app.getSettings().shader.palette;
-
-        if (ImGui::DragFloat("Iteration Interval", &iterationInterval, Constants::UI::UNLIMITED_DRAG_SPEED,
-                             Constants::UI::UNLIMITED_MIN_DRAG_SCALAR, Constants::UI::UNLIMITED_MAX_DRAG,
-                             Constants::UI::UNLIMITED_FMT_DRAG, ImGuiSliderFlags_Logarithmic)) {
-            iterationInterval = std::max(iterationInterval, FLT_MIN);
-            app.getRequests().requestShader();
-        }
-        ImGuiUtils::HelpMarker("Required iterations for the palette to cycle once");
-
-        ImGuiUtils::BeginSettings("Colors");
+    static void paletteColors(RFF2 &app) {
+        if (!ImGuiUtils::BeginSettings("Colors"))
+            return;
+        auto &colors = app.getSettings().shader.palette.colors;
         static int selected = -1;
         static int selectRequest = -1;
         static int page = 0;
@@ -171,6 +160,25 @@ namespace merutilm::rff2 {
 
         ImGui::EndChild();
         ImGuiUtils::EndSettings();
+    }
+
+    void FnShader::palette(RFF2 &app) {
+
+        if (!ImGuiUtils::BeginSettings("Palette"))
+            return;
+
+        auto &[colors, interiorColor, iterationColoring, singleIterationColoring, iterationInterval, offsetRatio,
+               animationSpeed] = app.getSettings().shader.palette;
+
+        if (ImGui::DragFloat("Iteration Interval", &iterationInterval, Constants::UI::UNLIMITED_DRAG_SPEED,
+                             Constants::UI::UNLIMITED_MIN_DRAG_SCALAR, Constants::UI::UNLIMITED_MAX_DRAG,
+                             Constants::UI::UNLIMITED_FMT_DRAG, ImGuiSliderFlags_Logarithmic)) {
+            iterationInterval = std::max(iterationInterval, FLT_MIN);
+            app.getRequests().requestShader();
+        }
+        ImGuiUtils::HelpMarker("Required iterations for the palette to cycle once");
+
+        paletteColors(app);
 
         std::array interiorRaw = {interiorColor.r, interiorColor.g, interiorColor.b};
         if (ImGui::ColorEdit3("Interior Color", interiorRaw.data(),
@@ -184,7 +192,7 @@ namespace merutilm::rff2 {
             if (loaded.empty()) {
                 vkh::logger::log_err("No colors found");
             } else {
-                app.getSettings().shader.palette.colors = loaded;
+                colors = loaded;
                 app.getRequests().requestShader();
             }
         }
@@ -216,7 +224,8 @@ namespace merutilm::rff2 {
     }
     void FnShader::stripe(RFF2 &app) {
 
-        ImGuiUtils::BeginSettings("Stripe");
+        if (!ImGuiUtils::BeginSettings("Stripe"))
+            return;
         auto &[stripeType, firstInterval, secondInterval, opacity, offset, animationSpeed, iterationColoring] =
                 app.getSettings().shader.stripe;
 
@@ -268,7 +277,8 @@ namespace merutilm::rff2 {
     }
     void FnShader::surface(RFF2 &app) {
 
-        ImGuiUtils::BeginSettings("Surface");
+        if (!ImGuiUtils::BeginSettings("Surface"))
+            return;
         auto &[depth, shadowBrightness, shadowOpacity, lightZenith, lightAzimuth, lightSharpness, lightStrength,
                distortionStrength, reflectionRatio, refractionRatio, waveFrequency, waveOffset, waveSpeed,
                waveStrength] = app.getSettings().shader.surface;
@@ -331,7 +341,8 @@ namespace merutilm::rff2 {
     }
     void FnShader::color(RFF2 &app) {
 
-        ImGuiUtils::BeginSettings("Color");
+        if (!ImGuiUtils::BeginSettings("Color"))
+            return;
         auto &[gamma, exposure, hue, saturation, brightness, contrast] = app.getSettings().shader.color;
 
         if (ImGui::SliderFloat("Gamma", &gamma, 0.5f, 1.5f)) {
@@ -362,7 +373,8 @@ namespace merutilm::rff2 {
     }
     void FnShader::fog(RFF2 &app) {
 
-        ImGuiUtils::BeginSettings("Fog");
+        if (!ImGuiUtils::BeginSettings("Fog"))
+            return;
         auto &[radius, opacity] = app.getSettings().shader.fog;
 
         if (ImGui::SliderFloat("Radius", &radius, 0, 1)) {
@@ -379,7 +391,8 @@ namespace merutilm::rff2 {
 
     void FnShader::bloom(RFF2 &app) {
 
-        ImGuiUtils::BeginSettings("Bloom");
+        if (!ImGuiUtils::BeginSettings("Bloom"))
+            return;
         auto &[threshold, radius, softness, intensity] = app.getSettings().shader.bloom;
 
         if (ImGui::SliderFloat("Threshold", &threshold, 0, 1)) {
@@ -404,7 +417,8 @@ namespace merutilm::rff2 {
     }
     void FnShader::noiseReduction(RFF2 &app) {
 
-        ImGuiUtils::BeginSettings("Noise Reduction");
+        if (!ImGuiUtils::BeginSettings("Noise Reduction"))
+            return;
         auto &[use, similarCountThreshold, differenceThreshold] = app.getSettings().shader.noiseReduction;
 
         if (ImGui::Checkbox("Use", &use)) {
@@ -426,7 +440,8 @@ namespace merutilm::rff2 {
     void FnShader::fractal3D(RFF2 &app) {
 
 
-        ImGuiUtils::BeginSettings("3D  (Wow epic)");
+        if (!ImGuiUtils::BeginSettings("3D  (Wow epic)"))
+            return;
         auto &[use, altitude, rotation, distance, baseIteration, divisor] = app.getSettings().shader.fractal3D;
 
         ImGui::Checkbox("Use", &use);

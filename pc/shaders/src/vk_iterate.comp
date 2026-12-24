@@ -1,5 +1,9 @@
 #version 450
+//
 // Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-27, 2026-11-28, 2026-12-02, 2026-12-04
+// Modified by GPT-6 on 2026-12-23, 2026-12-24
+//
+
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_vote : require
@@ -130,9 +134,9 @@ void emit_subgroup_active(bool emit_active, uint emit_index) {
     }
 }
 
-// Load one pixel slot, run basic-interior and Tile-SA checks, and prepare AT inputs if eligible.
-void load_and_prep_pixel(uint my_slot, uvec2 extent, uint tiles_x, bool interior_enabled, bool tile_sa_enabled,
-                         bool hold_on_max, inout uint local_interior, inout uint local_hit_max,
+// Load one pixel slot, run the basic interior check if enabled, and prepare AT inputs if eligible.
+void load_and_prep_pixel(uint my_slot, uvec2 extent, uint tiles_x, bool interior_enabled,
+                         bool hold_on_max, inout uint local_interior,
                          out uint out_index, out vec2 out_dz, out vec2 out_dc, out UInt128 out_iteration,
                          out UInt128 out_ref_iteration, out float out_curr_distance2, out bool out_valid,
                          out bool out_at_run, out bool out_at_resuming, out vec2 out_cw, out vec2 out_w,
@@ -196,53 +200,17 @@ void load_and_prep_pixel(uint my_slot, uvec2 extent, uint tiles_x, bool interior
     FexComplex dc_pix_fex = offset_conversion(uvec2(px, py), extent);
     out_dc = fex_complex_cast(dc_pix_fex) + render_meta.offset;
 
-    if (active_ctrl.mode == 0u && interior_enabled && u128_is_zero(out_iteration) && render_meta.log_zoom < 6.0 && !u128_is_zero(render_meta.max_ref_iteration)) {
-        if (check_interior_basic(render_meta.orbit[1] + out_dc)) {
-            iteration_settings.iterations[out_index] = u128_to_dd(render_meta.max_iteration);
-            batch_data.staging_values[out_index].iteration = u128_from_u64(1ul);
-            batch_result_data.completed[out_index] = hold_on_max ? 3u : 1u;
-            ++local_interior;
-            return;
+    if (active_ctrl.mode == 0u && u128_is_zero(out_iteration)) {
+        bool bounded = (render_meta.interior_detect_enabled & 32u) != 0u && 2u * py == extent.y && 2u * px >= extent.x;
+        if (!bounded && interior_enabled && render_meta.log_zoom < 6.0 && !u128_is_zero(render_meta.max_ref_iteration)) {
+            bounded = check_interior_basic(render_meta.orbit[1] + out_dc);
         }
-    }
-
-    if (active_ctrl.mode == 0u && tile_sa_enabled && u128_is_zero(out_iteration) && u128_is_zero(out_ref_iteration)) {
-        uint sa_tile_id = (py >> 4u) * tiles_x + (px >> 4u);
-        uint64_t sk = tile_sa.entries[sa_tile_id].skip_iter;
-        if (sk == UINT64_MAX) {
+        if (bounded) {
             iteration_settings.iterations[out_index] = u128_to_dd(render_meta.max_iteration);
             batch_data.staging_values[out_index].iteration = u128_from_u64(1ul);
             batch_result_data.completed[out_index] = hold_on_max ? 3u : 1u;
             ++local_interior;
             return;
-        } else if (!hold_on_max && u128_ge(u128_from_u64(sk), render_meta.max_iteration)) {
-            iteration_settings.iterations[out_index] = u128_to_dd(render_meta.max_iteration);
-            batch_data.staging_values[out_index].iteration = u128_from_u64(1ul);
-            batch_result_data.completed[out_index] = 1u;
-            ++local_hit_max;
-            return;
-        } else if (sk > 0ul) {
-            uint deg = tile_sa.header.degree;
-            const float inv_r_px = 1.0 / 10.6066017;
-            vec2 u = vec2((float(px) - (float(px & ~15u) + 7.5)) * inv_r_px,
-                          (float(py) - (float(py & ~15u) + 7.5)) * inv_r_px);
-            Fex scale_s = tile_sa.entries[sa_tile_id].scale_s;
-            float s_val = (scale_s.exponent >= -125 && scale_s.exponent <= 125) ? ldexp(scale_s.mantissa, scale_s.exponent) : 0.0;
-            vec2 su = u * s_val;
-            vec2 acc = tile_sa.entries[sa_tile_id].tb[deg - 1u];
-            for (uint k = deg - 1u; k > 0u; --k) {
-                acc = complex_mul(acc, su) + tile_sa.entries[sa_tile_id].tb[k - 1u];
-            }
-            vec2 dz_loc = complex_mul(acc, u) * s_val;
-            out_dz = tile_sa.entries[sa_tile_id].dz_mid + dz_loc;
-            out_iteration = u128_from_u64(sk);
-            out_ref_iteration = u128_from_u64(tile_sa.entries[sa_tile_id].skip_ref_iter);
-            vec2 z_sk = render_meta.orbit[compress(out_ref_iteration)] + out_dz;
-            out_curr_distance2 = norm2(z_sk);
-            if (u128_eq(out_ref_iteration, render_meta.max_ref_iteration) || max(z_sk) < max(out_dz)) {
-                out_ref_iteration = u128_zero();
-                out_dz = z_sk;
-            }
         }
     }
 
@@ -357,7 +325,6 @@ void main() {
     uint total_work = (active_ctrl.mode == 1u) ? active_ctrl.in_count : (tiles_x * tiles_y * 256u);
     uint batch_size = active_ctrl.batch_size;
     bool interior_enabled = (render_meta.interior_detect_enabled & 1u) != 0u;
-    bool tile_sa_enabled = (render_meta.interior_detect_enabled & 4u) != 0u;
     bool mpa_dc_guard = (render_meta.interior_detect_enabled & 16u) != 0u;
     bool hold_on_max = (active_ctrl.auto_extend_hold != 0u);
     UInt128 late_window = u128_sub(render_meta.max_iteration, u128_shr(render_meta.max_iteration, 2));
@@ -367,7 +334,7 @@ void main() {
     uint local_hit_max = 0u;
     float bailout2 = render_meta.bailout * render_meta.bailout;
     bool at_active = (use_at != 0u && at_meta.enabled != 0u);
-    bool dual_at = (at_active && !tile_sa_enabled && total_work >= 8192u);
+    bool dual_at = (at_active && total_work >= 8192u);
     float at_sqr_esc = at_active ? at_meta.sqr_escape_radius : 0.0;
     float at_safe_cw_bound = at_active ? (0.99 * (at_sqr_esc - sqrt(at_sqr_esc))) : 0.0;
     uint64_t at_budget64 = uint64_t(batch_size) * 16ul;
@@ -453,8 +420,8 @@ void main() {
                         uint64_t l_rem;
                         float l_d2;
                         bool l_val, l_at, l_res;
-                        load_and_prep_pixel(my_slot, extent, tiles_x, interior_enabled, tile_sa_enabled,
-                                            hold_on_max, local_interior, local_hit_max,
+                        load_and_prep_pixel(my_slot, extent, tiles_x, interior_enabled,
+                                            hold_on_max, local_interior,
                                             l_idx, l_dz, l_dc, l_iter, l_ref, l_d2, l_val, l_at, l_res, l_cw, l_w, l_rem);
                         if (p == 0u) {
                             idx0 = l_idx; dz0 = l_dz; dc0 = l_dc; iter0 = l_iter; ref_iter0 = l_ref; dist2_0 = l_d2;

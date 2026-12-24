@@ -48,7 +48,7 @@ FractalShark (Approximation Transform)
 The Approximation Transform (AT) algorithm in pc/src/rff2/mrthy/ATInfo.hpp and the compute shaders
 vk_iterate*.comp is adapted from FractalShark by Matthew Renzelmann
 (https://github.com/mattsaccount364/FractalShark, licensed under GNU GPL v3.0),
-which itself builds on the Approximation Transform introduced in Imagina by Zhuoran
+which itself builds on the Approximation Transform introduced in Imagina by Zhuoran Yu
 (https://github.com/5E-324/Imagina, licensed under GNU AGPL v3.0).
 
 
@@ -59,6 +59,12 @@ The clean-room implementation in pc/src/rff2/mb/MB2PeriodPredictor.hpp uses publ
 methods without copying any third-party source code:
 - Ball method for Mandelbrot period detection by Claude Heiland-Allen (mathr, https://mathr.co.uk/).
 - Perturbation Newton-Raphson nucleus refinement and minibrot size estimation (Robert Munafo, Mu-Ency).
+
+The Kalles Fraktaler 2 + Manual describes use of the ball method in
+Newton-Raphson zooming: https://mathr.co.uk/kf/manual.html
+The comparison with Fraktaler 3 in the Return Map paper refers to section 3
+of Claude Heiland-Allen's Deep Zoom (https://mathr.co.uk/web/deep-zoom.html).
+RFF's MPA derives skip levels from the periodic structure of the reference orbit.
 
 
 Persistent Threads and Intra-Warp Dynamic Work Refill
@@ -95,3 +101,154 @@ without copying any third-party source code:
   Doklady Akad. Nauk SSSR 145, 1962.
 - Richard P. Brent and H. T. Kung, "Fast Algorithms for Manipulating Formal Power Series",
   Journal of the ACM 25(4), 1978.
+
+
+RFF_Ultra and the companion papers
+----------------------------------
+
+Modified by GPT-6 on 2026-12-21, 2026-12-23, 2026-12-24, 2026-12-25
+
+RFF_Ultra (https://github.com/superfractal/RFF_Ultra) is a fork of RFF 2.0 by
+Merutilm (GNU GPL v3, https://github.com/Merutilm/RFF-2.0). The papers build on
+RFF 2.0's reference orbits, Fast-Period-Guessing (FPG), Multi-Periodic Approximation
+(MPA), reference compression (SRPC), Sensitivity-Tapered Multiple Shooting (STMS)
+and RFF location format.
+
+The JGMN and J-PRO papers discuss combining their methods with Merutilm's
+Hierarchical Nested Reference Estimation (HNRE-General) as future work.
+Both cite a local snapshot of RFF 2.0 labelled 2.7.0, specifically the HNRE-General
+section of README.md, the capture conditions in FnFractal.cpp and the canStep
+test in MB2ReferenceGenerator.hpp.
+
+The companion papers, their bibliographies (paper/references.bib) and the
+individual notices for research inputs are available in the Mandelbrot archive:
+https://github.com/superfractal/math/tree/main/proofs/mandelbrot
+
+Background on perturbation and deep zooms for AOML and J-PRO:
+- Claude Heiland-Allen, "Perturbation Techniques Applied to the Mandelbrot Set", 2013
+  https://mathr.co.uk/mandelbrot/perturbation.pdf
+- Claude Heiland-Allen, "Deep Zoom", Fraktaler 3 documentation
+  https://mathr.co.uk/web/deep-zoom.html
+
+
+AOML (Mandelbrot component center search)
+-----------------------------------------
+
+The AOML locator in pc/src/rff2/mb/MB2FastLocator.cpp and pc/src/rff2/mb/locator/
+reuses rendered orbits to locate component centers. The companion paper compares
+it with Merutilm's STMS.
+
+Background on finding nuclei, Newton basins and the size estimate used in
+center searches and Julia navigation:
+- Claude Heiland-Allen, "Nucleus"
+  https://www.mathr.co.uk/web/m-nucleus.html
+- Claude Heiland-Allen, "Atom Domains and Newton Basins", 2021
+  https://mathr.co.uk/blog/2021-11-12_atom_domains_and_newton_basins.html
+- Claude Heiland-Allen, "Deriving the Size Estimate", 2016
+  https://mathr.co.uk/blog/2016-12-24_deriving_the_size_estimate.html
+
+
+Julia Navigator (Julia-Guided Minibrot Navigation)
+--------------------------------------------------
+
+The normalized inverse-branch calculations, multi-stage orbit planning and preview palette
+in pc/src/rff2/mb/locator/JuliaNavigator.inl and pc/src/rff2/app/JuliaNavigator.cpp were
+developed for RFF_Ultra under GNU GPL v3. They use RFF_Ultra's existing AOML locator.
+Julia-Guided Minibrot Navigation (JGMN) is a descriptive name used in this project.
+
+Background on choosing patterns with Julia sets and repeated inverse branches:
+- Claude Heiland-Allen, "Patterns in Inflected Julia Sets", Alpaca proceedings,
+  September 2025. Zenodo record dated March 2026, DOI 10.5281/zenodo.17084394
+  https://2025.algorithmicpattern.org/proceedings/CVCS8B/paper.html
+- Claude Heiland-Allen, "Efficent automated Julia morphing", 2017
+  https://mathr.co.uk/blog/2017-11-09_efficent_automated_julia_morphing.html
+- Claude Heiland-Allen, "Inflector Gadget"
+  https://mathr.co.uk/web/inflector-gadget.html
+- Dinkydau00, "Explore Fractals - Unfolding a complex Julia morphing", video
+  https://www.youtube.com/watch?v=N0GzJPpXfkw
+- Kalles Fraktaler project, "Kalles Fraktaler 2 + Manual", Minibrot (Relative)
+  and Relative Folding controls, https://mathr.co.uk/kf/manual.html
+
+Background on Poincaré linearization for pc/src/rff2/mb/locator/JuliaCycle.inl:
+- Helena Mihaljević-Brandt and Jörn Peter, "Poincaré functions with spiders' webs",
+  Proc. Amer. Math. Soc. 140 (2012), 3193-3205, DOI 10.1090/s0002-9939-2012-11164-5,
+  arXiv:1010.0299
+- Gregory Derfel, Peter J. Grabner and Fritz Vogl, "Complex Asymptotics of
+  Poincaré Functions and Properties of Julia Sets", arXiv:0704.3952v2
+
+The implementation is independent. No source code, illustrations, palettes or data
+from these publications are incorporated in the program.
+
+
+J-PRO (parallel reference orbits from Julia-guided search)
+----------------------------------------------------------
+
+The search-state handoff, launch scheduling, fixed-point reconciliation and integration with
+MB2ReferenceGenerator were developed for RFF_Ultra under GNU GPL v3.
+The implementation spans pc/src/rff2/mb/locator/JuliaReference.inl,
+pc/src/rff2/mb/locator/JuliaFixedPoint.inl and pc/src/rff2/mb/MB2ReferenceGenerator.hpp.
+
+J-PRO is a project name. The implementation uses the existing GNU MP
+dependency for integer products and falls back to the renderer's ordinary
+recurrence when a predicted row cannot be reconciled.
+
+The optional CPU complex FFT square in pc/src/rff2/mb/JuliaFFT.cpp was
+developed for RFF_Ultra under GNU GPL v3, including its signed digit
+conversion, guard recovery and modular checks. It uses standard radix-2
+and radix-3 transforms. The prototype and the desktop implementation
+share project code. No external FFT library is bundled.
+
+References for parallel integration, transform roundoff and related implementations
+discussed in the J-PRO paper:
+- Martin J. Gander and Stefan Vandewalle, "Analysis of the Parareal Time-Parallel
+  Time-Integration Method", 2007, DOI 10.1137/05064607X
+- Colin Percival, "Rapid Multiplication Modulo the Sum and Difference of Highly
+  Composite Numbers", 2003, DOI 10.1090/S0025-5718-02-01419-9
+- Matthew Renzelmann (mattsaccount364), FractalShark documentation on GPU and
+  CPU reference calculation, sections 1 and 4, https://github.com/mattsaccount364/FractalShark
+- Cosmin E. Oancea and Stephen M. Watt, "High-Level Big Integer Arithmetic in
+  Futhark for GPUs", arXiv:2607.28897
+- Shota Kawakami and Daisuke Takahashi, "Computing FFTs at Target Precision
+  Using Lower-Precision FFTs", arXiv:2603.29129
+
+
+Benchmark inputs in the companion archive
+-----------------------------------------
+
+The AOML and return-map benchmarks include views derived from Fractadyne by
+Rithea Hong (WindySnowOwl), copyright (c) 2026 Rithea Hong.
+https://github.com/WindySnowOwl/fractadyne
+Eight AOML views derive from 62-fraqcel-4.5e31, with coordinate inspiration
+credited to kaludix. Both AOML and return_map_proofs include the MIT notice
+in location/LICENSE-FRACTADYNE-MIT.
+See the NOTICE in each paper's directory for individual sources and terms.
+This acknowledgement grants no additional rights to external inputs.
+
+
+Distribution and dependency notices
+-----------------------------------
+
+The root LICENSE contains the GNU GPL v3, Apache License 2.0 (OpenCV),
+GNU LGPL v3 (GNU MP) and the Dear ImGui MIT license. The OpenCV copyright
+notice is at the beginning of this file. These are the Apache license and
+notice texts referred to by the historical filenames in LICENSE.
+
+IBM Plex Sans KR is bundled under the SIL Open Font License 1.1.
+See res/OFL.txt in a desktop package or pc/res/OFL.txt in the source tree.
+GLM (MIT option), GLFW (zlib) and Native File Dialog Extended (zlib)
+are described in THIRD-PARTY-LICENSE.
+
+The compiled stb image decoder is the public-domain v1.35 implementation
+in pc/extern/stb/deprecated/stb_image.c. The submodule license above
+documents the terms offered by stb. The historical CC0 text in LICENSE
+does not replace the notices supplied by the submodule.
+
+The SHA-256 release tree records the Dear ImGui and stb submodule revisions
+in pc/cmake/PinnedDependencies.cmake and retrieves separate SHA-1 checkouts.
+
+Desktop packages include the upstream Vulkan-Helper, Dear ImGui and stb
+license files under licenses/. The accompanying SOURCE.txt identifies
+the renderer revision and gives directions for retrieving the sources
+of the linked dependencies, including the statically linked GNU MP library
+(https://gmplib.org/). The MPFR references in the companion manuscripts
+describe research tools and do not indicate a bundled MPFR runtime.

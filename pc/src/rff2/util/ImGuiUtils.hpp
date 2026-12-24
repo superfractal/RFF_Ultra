@@ -1,5 +1,6 @@
 //
 // Created by Merutilm on 10/7/26.
+// Modified by GPT-6 on 2026-12-23
 //
 
 #pragma once
@@ -41,19 +42,28 @@ namespace merutilm::rff2::ImGuiUtils {
         return result;
     }
 
-    static void BeginSettings(const char *txt) {
-        ImGui::SeparatorText(txt);
+    [[nodiscard]] static bool SectionHeader(const char *txt, bool defaultOpen = true) {
+        ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImGui::GetStyleColorVec4(ImGuiCol_ButtonHovered));
+        ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+        const bool open = ImGui::TreeNodeEx(txt, ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_FramePadding |
+                                                ImGuiTreeNodeFlags_SpanAvailWidth |
+                                                (defaultOpen ? ImGuiTreeNodeFlags_DefaultOpen : 0));
+        ImGui::PopStyleColor(2);
+        ImGui::SameLine();
+        ImGui::SeparatorText("");
+        return open;
+    }
+
+    [[nodiscard]] static bool BeginSettings(const char *txt) {
+        if (!SectionHeader(txt))
+            return false;
         ImGui::Indent();
         ImGui::PushID(txt);
+        return true;
     }
     static void EndSettings() {
         ImGui::PopID();
         ImGui::Unindent();
-    }
-
-    static void NextSettings(const char *txt) {
-        EndSettings();
-        BeginSettings(txt);
     }
 
     static void HelpMarker(const char *desc) {
@@ -110,7 +120,8 @@ namespace merutilm::rff2::ImGuiUtils {
 
 
     static bool BeginPresetExecutor(const char *txt) {
-        BeginSettings(txt);
+        if (!BeginSettings(txt))
+            return false;
         if (!ImGui::BeginTable(txt, COLS)) {
             EndSettings();
             return false;

@@ -1,4 +1,5 @@
 # Modified by Opus 5.5 on 2026-11-22
+# Modified by GPT-6 on 2026-12-25
 
 if (WIN32)
     if ("${MSYS2_CLANG}" STREQUAL "")
@@ -11,6 +12,7 @@ if (WIN32)
 endif ()
 
 
+include(cmake/PinnedDependencies.cmake)
 add_subdirectory(${CMAKE_SOURCE_DIR}/extern/vulkan-helper/src/vulkan-helper)
 
 target_link_libraries(${RFF_TARGET} PRIVATE

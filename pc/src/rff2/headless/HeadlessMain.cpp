@@ -1,6 +1,7 @@
 //
 // Modified by Opus 5.5 on 2026-11-22, 2026-11-23
 // Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-27, 2026-11-28, 2026-11-30, 2026-12-01
+// Modified by GPT-6 on 2026-12-23, 2026-12-24
 //
 
 // RFF-headless: computes an RFF dynamic map (.rfm) on the CPU or GPU without a window, swapchain, ImGui or file dialogs.
@@ -607,7 +608,7 @@ options:
                             typedRef->longestPeriod(), static_cast<complex<Num>>(renderData.getPerturbator()->off),
                             s.fractal.perturb.maxIteration, renderData.getPerturbator()->dcMax,
                             mpaInfo, atInfo, tableData, mapperData, commandPool,
-                            renderData.getPerturbator()->zoomedOutMpaGuard);
+                            renderData.getPerturbator()->zoomedOutMpaGuard, renderData.getPerturbator()->boundedTipRow);
 
             if (state.interruptRequested()) {
                 wc.core.getLogicalDevice().waitDeviceIdle();
@@ -746,10 +747,6 @@ options:
                                                    activeCtrlCtx.buffer, 0, activeCtrlCtx.bufferSize,
                                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
                                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-                    }
-
-                    if (mode == 0u && target->isTileSaEnabled()) {
-                        target->cmdDispatchTileSA(cbh, 0);
                     }
 
                     // Launch bounded persistent workers that dynamically refill per subgroup (Aila & Laine, HPG 2009; Tzeng et al., HPG 2010).

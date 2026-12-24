@@ -1,6 +1,7 @@
 //
 // Created by Merutilm on 2026-04-25.
 // Modified by Gemini 4 Neon on 2026-11-27, 2026-11-28
+// Modified by GPT-6 on 2026-12-23
 //
 
 #pragma once
@@ -643,7 +644,7 @@ namespace merutilm::rff2 {
         mp_limb_t *r = rhs.data;
         int64_t lhs_size = lhs.size;
         int64_t rhs_size = rhs.size;
-        const mp_size_t sgn = lhs_size * rhs_size;
+        const bool negative = (lhs_size < 0) != (rhs_size < 0);
         lhs_size = std::abs(lhs_size);
         rhs_size = std::abs(rhs_size);
         int64_t result_size = lhs_size + rhs_size;
@@ -663,7 +664,7 @@ namespace merutilm::rff2 {
         RFF_ASSERT(result.off + result.exp2div64 >= 0);
         const mp_limb_t top = mpn_mul(result_ptr + result.exp2div64, l, lhs_size, r, rhs_size);
         result_size += result.exp2div64 - (top == 0);
-        result_size = sgn < 0 ? -result_size : result_size;
+        result_size = negative ? -result_size : result_size;
         result.size = result_size;
     }
 
@@ -688,7 +689,7 @@ namespace merutilm::rff2 {
         mpn_copyi(result.data, result.data + lhs_size, lhs_size - rhs_size + 1);
         result.size = lhs_size - rhs_size;
         result.size += result.data[result.size] != 0;
-        if (rhs.size * lhs.size < 0)
+        if ((rhs.size < 0) != (lhs.size < 0))
             result.size = -result.size;
     }
 

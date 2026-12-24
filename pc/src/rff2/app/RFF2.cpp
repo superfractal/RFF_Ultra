@@ -2,6 +2,7 @@
 // Created by Merutilm on 2025-08-08.
 // Modified by Opus 5.5 on 2026-11-22, 2026-11-23
 // Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-26, 2026-11-27, 2026-11-28, 2026-11-30
+// Modified by GPT-6 on 2026-12-23, 2026-12-24
 //
 
 #include "RFF2.hpp"
@@ -508,6 +509,7 @@ namespace merutilm::rff2 {
 
     void RFF2::renderImGui() {
 
+        FnExplore::discardMovedJuliaView(*this);
         renderControlImGui();
         renderStatusImGui();
     }
@@ -516,21 +518,53 @@ namespace merutilm::rff2 {
     void RFF2::renderControlImGui() {
         if (!showControl)
             return;
+        const auto area = ImGui::GetIO().DisplaySize;
         ImGui::SetNextWindowSizeConstraints(ImVec2(300, 200), ImVec2(1920, 1080));
+        ImGui::SetNextWindowPos({area.x - 12, 12}, ImGuiCond_FirstUseEver, {1, 0});
+        ImGui::SetNextWindowSize({std::min(436.f, area.x), std::min(650.f, area.y - 64)}, ImGuiCond_FirstUseEver);
         ImGui::Begin("Control", nullptr);
         if (ImGui::BeginTabBar("Control")) {
+            if (ImGuiUtils::BeginTabItem("Explore")) {
+                if (ImGuiUtils::SectionHeader("Julia Navigator"))
+                    FnExplore::juliaNavigator(*this);
+                if (ImGuiUtils::SectionHeader("View")) {
+                    FnExplore::recompute(*this);
+                    ImGui::SameLine();
+                    FnExplore::cancelRender(*this);
+                    FnExplore::reset(*this);
+                    FnExplore::moveCursorToCenter(*this);
+                }
+                FnExplore::locateMinibrot(*this);
+                if (ImGuiUtils::SectionHeader("Advanced Precision", false))
+                    FnExplore::advancedPrecision(*this);
+                if (ImGuiUtils::SectionHeader("Reference", false)) {
+                    FnExplore::reuseReference(*this);
+                    FnExplore::regenerateApprox(*this);
+                    FnExplore::moveToCenter(*this);
+                    FnExplore::goToOriginalReference(*this);
+                    FnExplore::locateCenteredReference(*this);
+                }
+                if (ImGuiUtils::SectionHeader("Period predictor", false))
+                    FnExplore::periodPredictor(*this);
+                ImGuiUtils::EndTabItem();
+            }
             if (ImGuiUtils::BeginTabItem("File")) {
-                FnFile::saveShader(*this);
-                FnFile::saveMap(*this);
-                FnFile::saveImage(*this);
-                FnFile::saveLocation(*this);
-                FnFile::saveReference(*this);
-                FnFile::saveSettings(*this);
-                FnFile::loadShader(*this);
-                FnFile::loadMap(*this);
-                FnFile::loadLocation(*this);
-                FnFile::loadReference(*this);
-                FnFile::autoSaveBackup(*this);
+                if (ImGuiUtils::SectionHeader("Save")) {
+                    FnFile::saveShader(*this);
+                    FnFile::saveMap(*this);
+                    FnFile::saveImage(*this);
+                    FnFile::saveLocation(*this);
+                    FnFile::saveReference(*this);
+                    FnFile::saveSettings(*this);
+                }
+                if (ImGuiUtils::SectionHeader("Load")) {
+                    FnFile::loadShader(*this);
+                    FnFile::loadMap(*this);
+                    FnFile::loadLocation(*this);
+                    FnFile::loadReference(*this);
+                }
+                if (ImGuiUtils::SectionHeader("Backup"))
+                    FnFile::autoSaveBackup(*this);
                 ImGuiUtils::EndTabItem();
             }
             if (ImGuiUtils::BeginTabItem("Fractal")) {
@@ -538,8 +572,6 @@ namespace merutilm::rff2 {
                 FnFractal::iterations(*this);
                 FnFractal::sa(*this);
                 FnFractal::mpa(*this);
-                FnFractal::automaticIterations(*this);
-                FnFractal::absoluteIterationMode(*this);
                 ImGuiUtils::EndTabItem();
             }
             if (ImGuiUtils::BeginTabItem("Render")) {
@@ -574,22 +606,10 @@ namespace merutilm::rff2 {
                 FnVideo::dataSettings(*this);
                 FnVideo::animationSettings(*this);
                 FnVideo::exportSettings(*this);
-                FnVideo::generateVidKeyframes(*this);
-                FnVideo::exportZoomingVideo(*this);
-                ImGuiUtils::EndTabItem();
-            }
-            if (ImGuiUtils::BeginTabItem("Explore")) {
-                FnExplore::recompute(*this);
-                FnExplore::regenerateApprox(*this);
-                FnExplore::reset(*this);
-                FnExplore::cancelRender(*this);
-                FnExplore::moveCursorToCenter(*this);
-                FnExplore::reuseReference(*this);
-                FnExplore::moveToCenter(*this);
-                FnExplore::goToOriginalReference(*this);
-                FnExplore::locateCenteredReference(*this);
-                FnExplore::locateMinibrot(*this);
-                FnExplore::periodPredictor(*this);
+                if (ImGuiUtils::SectionHeader("Video Actions")) {
+                    FnVideo::generateVidKeyframes(*this);
+                    FnVideo::exportZoomingVideo(*this);
+                }
                 ImGuiUtils::EndTabItem();
             }
             ImGui::EndTabBar();

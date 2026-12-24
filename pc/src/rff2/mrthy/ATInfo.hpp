@@ -1,6 +1,7 @@
 //
 // Created by Gemini 4 Neon on 2026-11-24.
 // Modified by Gemini 4 Neon on 2026-11-27, 2026-11-28, 2026-12-02
+// Modified by GPT-6 on 2026-12-24
 //
 
 #pragma once
@@ -22,7 +23,7 @@
 #include "PA.h"
 #include "PAGenerator.h"
 
-// Approximation Transform (AT) adapted from FractalShark (https://github.com/mattsaccount364/FractalShark, GPL-3.0; originally Imagina, GPL-3.0).
+// AT adapted from Matthew Renzelmann's FractalShark (GPL-3.0), based on Zhuoran Yu's Imagina algorithm (AGPL-3.0 project). See NOTICE.
 namespace merutilm::rff2 {
 
     struct GpuATDataFex {

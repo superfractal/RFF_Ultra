@@ -1,6 +1,7 @@
 //
 // Created by Merutilm on 8/24/26.
 // Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-25, 2026-11-27, 2026-11-28, 2026-12-04
+// Modified by GPT-6 on 2026-12-23, 2026-12-24
 //
 
 #pragma once
@@ -41,64 +42,6 @@ namespace merutilm::rff2 {
     static_assert(sizeof(InteriorHistoryData<fex>) == 136);
     static_assert(sizeof(InteriorHistoryData<double>) == 136);
     static_assert(sizeof(InteriorHistoryData<dex>) == 264);
-
-    // Header layout matching TileSAHeader in binding 9 of desc_render_meta*.glsl.
-    struct GpuTileSAHeader {
-        uint32_t enabled = 0;
-        uint32_t degree = 8;
-        uint32_t tilesX = 0;
-        uint32_t tilesY = 0;
-        float eps = 1e-5f;
-        uint32_t maxSteps = 0;
-        uint32_t pad0 = 0;
-        uint32_t pad1 = 0;
-    };
-    static_assert(sizeof(GpuTileSAHeader) == 32);
-
-    template<Number Num>
-    struct GpuTileSAEntry;
-
-    template<>
-    struct GpuTileSAEntry<float> {
-        uint64_t skipIter = 0;
-        uint64_t skipRefIter = 0;
-        complex<float> dzMid = {};
-        fex scaleS = {};
-        complex<float> tb[12] = {};
-    };
-    static_assert(sizeof(GpuTileSAEntry<float>) == 128);
-
-    template<>
-    struct GpuTileSAEntry<fex> {
-        uint64_t skipIter = 0;
-        uint64_t skipRefIter = 0;
-        complex<fex> dzMid = {};
-        fex scaleS = {};
-        uint32_t pad0 = 0;
-        uint32_t pad1 = 0;
-        complex<float> tb[12] = {};
-    };
-    static_assert(sizeof(GpuTileSAEntry<fex>) == 144);
-
-    template<>
-    struct GpuTileSAEntry<double> {
-        uint64_t skipIter = 0;
-        uint64_t skipRefIter = 0;
-        complex<double> dzMid = {};
-        dex scaleS = {};
-        complex<double> tb[12] = {};
-    };
-    static_assert(sizeof(GpuTileSAEntry<double>) == 240);
-
-    template<>
-    struct GpuTileSAEntry<dex> {
-        uint64_t skipIter = 0;
-        uint64_t skipRefIter = 0;
-        complex<dex> dzMid = {};
-        dex scaleS = {};
-        complex<double> tb[12] = {};
-    };
-    static_assert(sizeof(GpuTileSAEntry<dex>) == 256);
 
     // Header layout matching SrpcMeta binding 7 in desc_render_meta*.glsl.
     struct GpuSrpcHeader {
@@ -170,7 +113,6 @@ namespace merutilm::rff2 {
         static constexpr uint32_t BINDING_RM_INTERIOR_HISTORY_SSBO = 6;
         static constexpr uint32_t BINDING_RM_SRPC_META_SSBO = 7;
         static constexpr uint32_t BINDING_RM_AT_META_SSBO = 8;
-        static constexpr uint32_t BINDING_RM_TILE_SA_SSBO = 9;
 
 
         static constexpr uint32_t SET_BATCH_RESULT = 2;
@@ -194,35 +136,14 @@ namespace merutilm::rff2 {
             }
         }
 
-        static const char *tileSaShaderName() {
-            if constexpr (std::is_same_v<Num, float>) {
-                return "vk_tile_sa.comp";
-            } else if constexpr (std::is_same_v<Num, fex>) {
-                return "vk_tile_sa_fex.comp";
-            } else if constexpr (std::is_same_v<Num, double>) {
-                return "vk_tile_sa_double.comp";
-            } else {
-                static_assert(std::is_same_v<Num, dex>);
-                return "vk_tile_sa_dex.comp";
-            }
-        }
-
         vkh::BufferContext interiorHistoryCtx{};
         vkh::BufferContext srpcMetaCtx{};
         vkh::BufferContext atMetaCtx{};
-        vkh::BufferContext tileSaCtx{};
-        VkPipeline tileSaPipelines[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
         uint32_t interiorHistoryPixels = 0;
         uint32_t writeBufferPixels = 0;
-        uint32_t writeBufferWidth = 0;
-        uint32_t writeBufferHeight = 0;
-        uint32_t tileSaTilesX = 0;
-        uint32_t tileSaTilesY = 0;
-        uint32_t tileSaAllocTiles = 0;
         bool mpaIgnored = false;
         bool srpcEnabled = false;
         bool atEnabled = false;
-        bool tileSaEnabled = false;
 
         void updateSpecializationIndex() {
             specializationIndex = (mpaIgnored ? 1u : 0u) | (srpcEnabled ? 2u : 0u) | (atEnabled ? 4u : 0u);
@@ -235,8 +156,6 @@ namespace merutilm::rff2 {
             releaseInteriorHistoryBuffer();
             releaseSrpcMetaBuffer();
             releaseAtMetaBuffer();
-            releaseTileSaBuffer();
-            releaseTileSaPipelines();
         }
 
         void releaseInteriorHistoryBuffer() {
@@ -261,107 +180,6 @@ namespace merutilm::rff2 {
             atMetaCtx = {};
         }
 
-        void releaseTileSaBuffer() {
-            if (tileSaCtx.buffer != VK_NULL_HANDLE) {
-                vkh::BufferContext::destroyContext(wc.core, tileSaCtx);
-            }
-            tileSaCtx = {};
-            tileSaAllocTiles = 0;
-            tileSaTilesX = 0;
-            tileSaTilesY = 0;
-        }
-
-        void releaseTileSaPipelines() {
-            const VkDevice device = wc.core.getLogicalDevice().getLogicalDeviceHandle();
-            for (VkPipeline &p: tileSaPipelines) {
-                if (p != VK_NULL_HANDLE) {
-                    vkDestroyPipeline(device, p, nullptr);
-                    p = VK_NULL_HANDLE;
-                }
-            }
-        }
-
-        bool ensureTileSaPipelines() {
-            if (tileSaPipelines[0] != VK_NULL_HANDLE && tileSaPipelines[1] != VK_NULL_HANDLE) {
-                return true;
-            }
-            try {
-                auto &shader = pickFromGlobalRepository<vkh::GlobalShaderModuleRepo, vkh::ShaderModule &>(
-                        tileSaShaderName());
-                const VkPipelineLayout layout = pipeline->getLayout().getLayoutHandle();
-                const VkDevice device = wc.core.getLogicalDevice().getLogicalDeviceHandle();
-                const uint32_t srpcVals[2] = {0u, 1u};
-                VkSpecializationMapEntry mapEntry{.constantID = SPECIALIZATION_SRPC_MODE, .offset = 0, .size = sizeof(uint32_t)};
-                VkSpecializationInfo specInfos[2];
-                VkComputePipelineCreateInfo createInfos[2];
-                for (int i = 0; i < 2; ++i) {
-                    specInfos[i] = {.mapEntryCount = 1,
-                                    .pMapEntries = &mapEntry,
-                                    .dataSize = sizeof(uint32_t),
-                                    .pData = &srpcVals[i]};
-                    createInfos[i] = {
-                            .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-                            .pNext = nullptr,
-                            .flags = 0,
-                            .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                                      .pNext = nullptr,
-                                      .flags = 0,
-                                      .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-                                      .module = shader.getShaderModuleHandle(),
-                                      .pName = "main",
-                                      .pSpecializationInfo = &specInfos[i]},
-                            .layout = layout,
-                            .basePipelineHandle = VK_NULL_HANDLE,
-                            .basePipelineIndex = -1,
-                    };
-                }
-                if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 2, createInfos, nullptr, tileSaPipelines) !=
-                    VK_SUCCESS) {
-                    releaseTileSaPipelines();
-                    return false;
-                }
-                return true;
-            } catch (...) {
-                releaseTileSaPipelines();
-                return false;
-            }
-        }
-
-        [[nodiscard]] bool isTileSaEnabled() const { return tileSaEnabled; }
-
-        void cmdDispatchTileSA(const VkCommandBuffer cbh, const uint32_t frameIndex) const {
-            if (!tileSaEnabled || tileSaTilesX == 0 || tileSaTilesY == 0 || tileSaCtx.buffer == VK_NULL_HANDLE) {
-                return;
-            }
-            const VkPipeline pipe = tileSaPipelines[srpcEnabled ? 1 : 0];
-            if (pipe == VK_NULL_HANDLE) {
-                return;
-            }
-            vkCmdBindPipeline(cbh, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-            const std::vector<VkDescriptorSet> sets = pipeline->enumerateDescriptorSets(frameIndex);
-            vkCmdBindDescriptorSets(cbh, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->getLayout().getLayoutHandle(), 0,
-                                    static_cast<uint32_t>(sets.size()), sets.data(), 0, nullptr);
-            const uint32_t tileCount = tileSaTilesX * tileSaTilesY;
-            if constexpr (IS_FP64) {
-                vkCmdDispatch(cbh, (tileCount + 63u) / 64u, 1u, 1u);
-            } else {
-                vkCmdDispatch(cbh, tileCount, 1u, 1u);
-            }
-            const VkBufferMemoryBarrier barrier{
-                    .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                    .pNext = nullptr,
-                    .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-                    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                    .buffer = tileSaCtx.buffer,
-                    .offset = 0,
-                    .size = tileSaCtx.bufferSize,
-            };
-            vkCmdPipelineBarrier(cbh, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
-                                 nullptr, 1, &barrier, 0, nullptr);
-        }
-
         void updateQueue(vkh::DescriptorUpdateQueue &queue, uint32_t frameIndex) override;
         void pipelineInitialized() override;
         void renderContextRefreshed() override;
@@ -375,7 +193,8 @@ namespace merutilm::rff2 {
                      const std::vector<complex<Num>> &reference, const ReferenceCompressor &refCompressor,
                      itt::ref longestPeriod, complex<Num> offset, itt::ptb maxIteration, dex dcMax,
                      const MPAInfo *mpaInfo, const ATInfo<Num> *atInfo, CachedPodVector &mpTableData,
-                     CachedPodVector &mapperData, vkh::CommandPool &commandPool, bool zoomedOutMpaGuard = false);
+                     CachedPodVector &mapperData, vkh::CommandPool &commandPool, bool zoomedOutMpaGuard = false,
+                     bool boundedTipRow = false);
 
         void cmdUpdateMaxIteration(VkCommandBuffer cbh, itt::ptb maxIteration) const;
 
@@ -399,7 +218,7 @@ namespace merutilm::rff2 {
         writeDescriptorMF([&desc](vkh::DescriptorUpdateQueue &queue, const uint32_t frameIndex) {
             desc.queue(queue, frameIndex, {},
                        {BINDING_RM_BATCH_INFO_UBO, BINDING_RM_TABLE_INFO_UBO, BINDING_RM_INTERIOR_HISTORY_SSBO,
-                        BINDING_RM_SRPC_META_SSBO, BINDING_RM_AT_META_SSBO, BINDING_RM_TILE_SA_SSBO});
+                        BINDING_RM_SRPC_META_SSBO, BINDING_RM_AT_META_SSBO});
         });
     }
 
@@ -423,7 +242,6 @@ namespace merutilm::rff2 {
         auto &rmInteriorExtSSBO = desc.template get<vkh::ExternShaderStorage>(0, BINDING_RM_INTERIOR_HISTORY_SSBO);
         auto &rmSrpcExtSSBO = desc.template get<vkh::ExternShaderStorage>(0, BINDING_RM_SRPC_META_SSBO);
         auto &rmAtExtSSBO = desc.template get<vkh::ExternShaderStorage>(0, BINDING_RM_AT_META_SSBO);
-        auto &rmTileSaExtSSBO = desc.template get<vkh::ExternShaderStorage>(0, BINDING_RM_TILE_SA_SSBO);
         auto &rmSSBOHost = rmSSBO.getHostObject();
         rmSSBOHost.template resizeArray<complex<Num>>(TARGET_RM_ORBIT_ACTIVE, 0);
         rmSSBO.reloadBuffer();
@@ -433,17 +251,14 @@ namespace merutilm::rff2 {
         releaseInteriorHistoryBuffer();
         releaseSrpcMetaBuffer();
         releaseAtMetaBuffer();
-        releaseTileSaBuffer();
-        tileSaEnabled = false;
         rmInteriorExtSSBO.context = engine.getSharedResource().dummyBuffer;
         rmSrpcExtSSBO.context = engine.getSharedResource().dummyBuffer;
         rmAtExtSSBO.context = engine.getSharedResource().dummyBuffer;
-        rmTileSaExtSSBO.context = engine.getSharedResource().dummyBuffer;
 
         writeDescriptorMF([&desc](vkh::DescriptorUpdateQueue &queue, const uint32_t frameIndex) {
             desc.queue(queue, frameIndex, {},
                        {BINDING_RM_SSBO, BINDING_RM_INTERIOR_HISTORY_SSBO, BINDING_RM_SRPC_META_SSBO,
-                        BINDING_RM_AT_META_SSBO, BINDING_RM_TILE_SA_SSBO});
+                        BINDING_RM_AT_META_SSBO});
         });
     }
 
@@ -454,7 +269,7 @@ namespace merutilm::rff2 {
                                   const itt::ref longestPeriod, const complex<Num> offset, const itt::ptb maxIteration,
                                   const dex dcMax, const MPAInfo *mpaInfo, const ATInfo<Num> *atInfo,
                                   CachedPodVector &mpTableData, CachedPodVector &mapperData,
-                                  vkh::CommandPool &commandPool, const bool zoomedOutMpaGuard) {
+                                  vkh::CommandPool &commandPool, const bool zoomedOutMpaGuard, const bool boundedTipRow) {
 
         using namespace SharedDescriptorTemplate;
         auto &desc = getDescriptor(SET_RENDER_META);
@@ -465,7 +280,6 @@ namespace merutilm::rff2 {
         auto &rmInteriorExtSSBO = desc.template get<vkh::ExternShaderStorage>(0, BINDING_RM_INTERIOR_HISTORY_SSBO);
         auto &rmSrpcExtSSBO = desc.template get<vkh::ExternShaderStorage>(0, BINDING_RM_SRPC_META_SSBO);
         auto &rmAtExtSSBO = desc.template get<vkh::ExternShaderStorage>(0, BINDING_RM_AT_META_SSBO);
-        auto &rmTileSaExtSSBO = desc.template get<vkh::ExternShaderStorage>(0, BINDING_RM_TILE_SA_SSBO);
 
         auto &rmSSBOHost = rmSSBO.getHostObject();
         auto &rmTableUBOHost = rmTableUBO.getHostObject();
@@ -514,66 +328,6 @@ namespace merutilm::rff2 {
             releaseInteriorHistoryBuffer();
         }
         rmInteriorExtSSBO.context = (interiorEnabled & 3u) != 0u ? interiorHistoryCtx : engine.getSharedResource().dummyBuffer;
-
-        // Allocate and configure the per-16x16-tile Series Approximation SSBO when GPU Tile-Local SA is enabled.
-        tileSaEnabled = false;
-        const bool wantTileSa = frt.sa.useTileSa && writeBufferWidth > 0 && writeBufferHeight > 0 && maxIteration >= 32;
-        if (wantTileSa && ensureTileSaPipelines()) {
-            const uint32_t tilesX = (writeBufferWidth + 15u) >> 4u;
-            const uint32_t tilesY = (writeBufferHeight + 15u) >> 4u;
-            const uint32_t tileCount = tilesX * tilesY;
-            const VkDeviceSize requiredBytes =
-                    sizeof(GpuTileSAHeader) + static_cast<VkDeviceSize>(tileCount) * sizeof(GpuTileSAEntry<Num>);
-            const auto &memProps = wc.core.getPhysicalDeviceLoader().getPhysicalDeviceMemoryProperties();
-            VkDeviceSize deviceHeap = 0;
-            for (uint32_t i = 0; i < memProps.memoryHeapCount; ++i) {
-                if ((memProps.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
-                    deviceHeap = std::max(deviceHeap, memProps.memoryHeaps[i].size);
-                }
-            }
-            if (deviceHeap > 0 && requiredBytes <= deviceHeap * 3 / 4) {
-                if (tileSaAllocTiles != tileCount || tileSaCtx.buffer == VK_NULL_HANDLE) {
-                    releaseTileSaBuffer();
-                    try {
-                        tileSaCtx = vkh::BufferContext::createContext(
-                                wc.core, {.size = requiredBytes,
-                                          .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                          .properties = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT});
-                        tileSaAllocTiles = tileCount;
-                    } catch (...) {
-                        releaseTileSaBuffer();
-                    }
-                }
-                if (tileSaCtx.buffer != VK_NULL_HANDLE) {
-                    tileSaTilesX = tilesX;
-                    tileSaTilesY = tilesY;
-                    const uint32_t degree = std::clamp<uint32_t>(frt.sa.tileSaDegree, 4u, 12u);
-                    const float eps = std::pow(10.0f, std::clamp(frt.sa.tileSaEpsilonPower, -12.0f, -2.0f));
-                    const GpuTileSAHeader header{
-                            .enabled = 1u,
-                            .degree = degree,
-                            .tilesX = tilesX,
-                            .tilesY = tilesY,
-                            .eps = eps,
-                            .maxSteps = static_cast<uint32_t>(
-                                    std::min<itt::ptb>(maxIteration, IS_FP64 ? 32768ull : 65536ull)),
-                            .pad0 = 0u,
-                            .pad1 = 0u,
-                    };
-                    const vkh::ScopedNewCommandBufferExecutor executor(wc.core, commandPool);
-                    vkCmdUpdateBuffer(executor.getCommandBuffer().getCommandBufferHandle(), tileSaCtx.buffer, 0,
-                                      sizeof(GpuTileSAHeader), &header);
-                    tileSaEnabled = true;
-                    interiorEnabled |= 4u;
-                }
-            } else {
-                releaseTileSaBuffer();
-            }
-        } else {
-            releaseTileSaBuffer();
-        }
-        rmTileSaExtSSBO.context = tileSaEnabled ? tileSaCtx : engine.getSharedResource().dummyBuffer;
 
         // Pack reference and pulled-MPA SRPC metadata into a compact DEVICE_LOCAL SSBO.
         const bool hasMpaTable = mpaInfo != nullptr && mpTableData.sizeUsed != 0 && mapperData.sizeUsed != 0;
@@ -689,6 +443,9 @@ namespace merutilm::rff2 {
         if (zoomedOutMpaGuard) {
             interiorEnabled |= 16u;
         }
+        if (boundedTipRow) {
+            interiorEnabled |= 32u;
+        }
         rmSSBOHost.template set<itt::GpuUInt128>(TARGET_RM_MAX_ITERATION, itt::GpuUInt128::from(maxIteration));
         rmSSBOHost.template set<itt::GpuUInt128>(TARGET_RM_MAX_REF_ITERATION, itt::GpuUInt128::from(longestPeriod));
         if constexpr (IS_FP64) {
@@ -747,8 +504,7 @@ namespace merutilm::rff2 {
         writeDescriptorMF([&desc](vkh::DescriptorUpdateQueue &queue, const uint32_t frameIndex) {
             desc.queue(queue, frameIndex, {},
                        {BINDING_RM_SSBO, BINDING_RM_TABLE_DATA_SSBO, BINDING_RM_MAPPER_SSBO,
-                        BINDING_RM_INTERIOR_HISTORY_SSBO, BINDING_RM_SRPC_META_SSBO, BINDING_RM_AT_META_SSBO,
-                        BINDING_RM_TILE_SA_SSBO});
+                        BINDING_RM_INTERIOR_HISTORY_SSBO, BINDING_RM_SRPC_META_SSBO, BINDING_RM_AT_META_SSBO});
         });
     }
     // Updates render_meta.max_iteration in-place on GPU for Auto-Extend without re-uploading orbit buffers.
@@ -779,8 +535,6 @@ namespace merutilm::rff2 {
                                             const uint32_t height) {
         using namespace SharedDescriptorTemplate;
 
-        writeBufferWidth = width;
-        writeBufferHeight = height;
         writeBufferPixels = width * height;
         auto &desc = getDescriptor(SET_RENDER_META);
         auto &rmBatchSSBO = desc.template get<vkh::ShaderStorage>(0, BINDING_RM_BATCH_SSBO);
@@ -888,7 +642,6 @@ namespace merutilm::rff2 {
         auto rmInteriorExtSSBO = std::make_unique<vkh::ExternShaderStorage>(engine.getSharedResource().dummyBuffer);
         auto rmSrpcExtSSBO = std::make_unique<vkh::ExternShaderStorage>(engine.getSharedResource().dummyBuffer);
         auto rmAtExtSSBO = std::make_unique<vkh::ExternShaderStorage>(engine.getSharedResource().dummyBuffer);
-        auto rmTileSaExtSSBO = std::make_unique<vkh::ExternShaderStorage>(engine.getSharedResource().dummyBuffer);
 
 
         vkh::DescriptorManager descManagerRenderMeta;
@@ -906,8 +659,6 @@ namespace merutilm::rff2 {
                                                std::move(rmSrpcExtSSBO));
         descManagerRenderMeta.appendExternSSBO(BINDING_RM_AT_META_SSBO, VK_SHADER_STAGE_COMPUTE_BIT,
                                                std::move(rmAtExtSSBO));
-        descManagerRenderMeta.appendExternSSBO(BINDING_RM_TILE_SA_SSBO, VK_SHADER_STAGE_COMPUTE_BIT,
-                                               std::move(rmTileSaExtSSBO));
 
         appendUniqueDescriptor(SET_RENDER_META, descriptors, std::move(descManagerRenderMeta));
         appendDescriptor<DescBatchResult>(SET_BATCH_RESULT, descriptors);

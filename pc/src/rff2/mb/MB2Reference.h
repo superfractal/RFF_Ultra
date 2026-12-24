@@ -2,6 +2,7 @@
 // Created by Merutilm on 2025-05-18.
 // Modified by Opus 5.5 on 2026-11-22
 // Modified by Gemini 4 Neon on 2026-11-27, 2026-11-28
+// Modified by GPT-6 on 2026-12-23
 //
 
 #pragma once
@@ -148,6 +149,15 @@ namespace merutilm::rff2 {
             const double logZoom, const dex dcMax, ReferenceData<Num> &&data,
             std::vector<complex<double>> &&compressedArrayLo, std::vector<ReturnMapDerivInfo> &&returnMapDerivs,
             std::vector<FpgPeriodEntry> &&fpgFrontier) {
+        // Older files at ±i may store a stale final value or fractional limbs left over from a previous step.
+        if (center.real.size == 0 && center.imag.compare_abs(1) == 0 && refSettings.center.real.size == 0 &&
+            refSettings.center.imag.compare(center.imag.sgn()) == 0) {
+            for (auto &checkpoint : checkpoints) {
+                const auto [re, im] = imaginaryUnitOrbit(checkpoint.refIteration, center.imag.sgn());
+                if (checkpoint.z.real.compare(re) != 0 || checkpoint.z.imag.compare(im) != 0)
+                    checkpoint.z = fixed_point_complex(re, im, -1);
+            }
+        }
         auto result = std::make_unique<MB2Reference>(std::move(generalSettings), std::move(refSettings),
                                                      std::move(center), std::move(period), std::move(checkpoints),
                                                      fpgBn, logZoom, dcMax, std::move(fpgFrontier));

@@ -2,6 +2,7 @@
 // Created by Merutilm on 2026-05-13.
 // Modified by Opus 5.5 on 2026-11-22
 // Modified by Gemini 4 Neon on 2026-11-24, 2026-11-27, 2026-11-28, 2026-12-02, 2026-12-04
+// Modified by GPT-6 on 2026-12-23
 //
 
 #pragma once
@@ -280,6 +281,7 @@ namespace merutilm::rff2 {
         baseMaxIteration = ptbSettings.maxIteration;
         fractalSettings.perturb = ptbSettings;
         fractalSettings.general.logZoom = logZoom;
+        perturbator->updateTipRow(newCenter, dcMax);
 
         const itt::ptb refPeriod = reference->longestPeriod();
         usedFpgFrontierPeriod = false;

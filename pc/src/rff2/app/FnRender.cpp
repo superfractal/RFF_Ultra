@@ -1,6 +1,7 @@
 //
 // Created by Merutilm on 2025-05-14.
 // Modified by Gemini 4 Neon on 2026-11-23, 2026-11-24, 2026-11-30
+// Modified by GPT-6 on 2026-12-23
 //
 
 #include "FnRender.hpp"
@@ -19,7 +20,8 @@ namespace merutilm::rff2 {
         static std::array resolutionTemp{width, height};
         static float clarityMultiplierTemp = clarityMultiplier;
         static bool valueChanged = false;
-        ImGuiUtils::BeginSettings("Resolution Properties");
+        if (!ImGuiUtils::BeginSettings("Resolution Properties"))
+            return;
 
         if (ImGui::InputScalarN("Window size", ImGuiDataType_U32, resolutionTemp.data(), 2)) {
             resolutionTemp[0] = std::max(resolutionTemp[0], Constants::Render::MIN_WINDOW_WIDTH);
@@ -63,7 +65,8 @@ namespace merutilm::rff2 {
 
     void FnRender::setRenderProperties(RFF2 &app) {
 
-        ImGuiUtils::BeginSettings("Set Render Properties");
+        if (!ImGuiUtils::BeginSettings("Set Render Properties"))
+            return;
         float &fps = app.getSettings().render.display.fps;
 
         constexpr uint32_t minThreads = 1;
@@ -99,7 +102,8 @@ namespace merutilm::rff2 {
         if (!app.engine->getCore().getPhysicalDeviceLoader().getPhysicalDeviceFeatures().shaderInt64)
             return;
 
-        ImGuiUtils::BeginSettings("Compute Shader");
+        if (!ImGuiUtils::BeginSettings("Compute Shader"))
+            return;
 
         auto &[use, useFp64, preferredBatchDuration, allowedGlitchPixelCount, completelyIgnoreMpa,
                automaticAcceptMpaBatches] = app.getSettings().render.computeShader;

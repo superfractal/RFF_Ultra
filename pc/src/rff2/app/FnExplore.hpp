@@ -1,6 +1,7 @@
 //
 // Created by Merutilm on 2025-05-16.
 // Modified by Gemini 4 Neon on 2026-11-26
+// Modified by GPT-6 on 2026-12-21, 2026-12-24
 //
 
 #pragma once
@@ -20,6 +21,9 @@ namespace merutilm::rff2 {
         static void goToOriginalReference(RFF2 &app);
         static void locateCenteredReference(RFF2 &app);
         static void locateMinibrot(RFF2 &app);
+        static void advancedPrecision(RFF2 &app);
+        static void discardMovedJuliaView(RFF2 &app);
+        static void juliaNavigator(RFF2 &app);
         static void periodPredictor(RFF2 &app);
     };
 } // namespace merutilm::rff2

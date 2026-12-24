@@ -3,6 +3,7 @@
 // Sensitivity-Tapered Multiple Shooting (STMS) Algorithm by GPT-6 Astra on 2026-09-10
 // Re-Implemented by Merutilm on 2026-09-13
 // Modified by Gemini 4 Neon on 2026-11-27, 2026-11-28
+// Modified by GPT-6 on 2026-12-18, 2026-12-19
 //
 
 #include "MB2Locator.hpp"
@@ -22,8 +23,7 @@ namespace merutilm::rff2 {
     MB2Locator::MB2Locator(const ParallelRenderState &state, const MB2RenderDataBase &data,
                            const ExpLocatorSettings &locSettings, FnListeners::FnLocatingMB2W &&fnLocatingMB2W) :
         state(state), reference(*data.getReference()), locSettings(locSettings), threads(data.fractalSettings.general.threads),
-        currCenter(data.fractalSettings.reference.center),
-        checkpoints(data.getReference()->checkpoints), fnLocatingMB2W(std::move(fnLocatingMB2W)) {}
+        currCenter(data.fractalSettings.reference.center), fnLocatingMB2W(std::move(fnLocatingMB2W)) {}
 
     fixed_point_complex MB2Locator::calcCenterOffset(const MB2ReferenceBase &reference) {
 
@@ -150,12 +150,11 @@ namespace merutilm::rff2 {
             uint32_t partitionIndex = 0;
             {
                 std::scoped_lock lock(partitionPickerMutex);
-                partitionIndex = processedPartition++;
-
-                if (partitionIndex >= checkpoints.size() - 1) {
+                if (processedPartition >= checkpoints.size() - 1) {
                     return PartitionStatus::SUCCESS;
                 }
 
+                partitionIndex = processedPartition++;
                 fnLocatingMB2W(dcCurrExp10, partitionIndex, static_cast<uint32_t>(checkpoints.size() - 1));
             }
 
@@ -348,9 +347,22 @@ namespace merutilm::rff2 {
         return std::ranges::any_of(status, [](const PartitionStatus &s) { return s != PartitionStatus::SUCCESS; });
     }
 
-    std::optional<MB2LocateResult> MB2Locator::locate() {
+    std::optional<MB2LocateResult> MB2Locator::locate(const double viewWidth, const double viewHeight) {
+        if (state.interruptRequested() || reference.checkpoints.empty() || reference.period.empty())
+            return std::nullopt;
 
         const auto &rmDerivs = reference.getReturnMapDerivs();
+        if (locSettings.fastEstimate && rmDerivs.empty()) {
+            auto estimate = estimateCenter(viewWidth, viewHeight);
+            if (state.interruptRequested())
+                return std::nullopt;
+            if (estimate) {
+                vkh::logger::log("Locate Minibrot used the fast estimate (period {}).", itt::u128tostr(estimate->estimatedPeriod));
+                return estimate;
+            }
+        }
+
+        checkpoints = reference.checkpoints;
         if (!rmDerivs.empty()) {
             bool hasSkippedGap = false;
             for (size_t i = 0; i + 1 < checkpoints.size(); ++i) {
@@ -364,9 +376,31 @@ namespace merutilm::rff2 {
             }
         }
 
+        if (checkpoints.size() < 2)
+            return std::nullopt;
+
+        auto dc = calcCenterOffset(reference);
+        if (reference.dcMax < static_cast<complex<dex>>(dc).max()) {
+            if (locSettings.fastEstimate && rmDerivs.empty()) {
+                auto result = locateExtended(viewWidth, viewHeight);
+                if (result || state.interruptRequested())
+                    return result;
+            }
+            vkh::logger::log_err("Center could not be found");
+            return std::nullopt;
+        }
+        if (locSettings.fastEstimate && rmDerivs.empty())
+            vkh::logger::log("Fast estimate unavailable. Using the standard locator.");
+        return refine(std::move(dc));
+    }
+
+    std::optional<MB2LocateResult> MB2Locator::refine(fixed_point_complex dc) {
         const int64_t refExp10 = Perturbator::logZoomToExp10(reference.logZoom);
         double aimLogZoom = reference.logZoom * 2;
         int64_t aimExp10 = refExp10 * 2;
+
+        if (checkpoints.size() > std::numeric_limits<uint32_t>::max())
+            return std::nullopt;
 
         // copy checkpoints
         blockResults.resize(checkpoints.size() - 1, BlockResult{
@@ -395,10 +429,6 @@ namespace merutilm::rff2 {
         }
 
 
-        fixed_point_complex dc(0.0, 0.0, refExp10);
-
-        calcCenterOffset(dc, checkpoints.back().z.create_variant(refExp10),
-                         fixed_point_complex(reference.fpgBn, refExp10), threadTempCaches[0].temps);
         fixed_point_complex::add(currCenter, currCenter, dc);
 
         dex dcd = static_cast<complex<dex>>(dc).max();
@@ -407,11 +437,6 @@ namespace merutilm::rff2 {
         std::array<int64_t, EXP10_HISTORY_LENGTH> exp10History{};
         // Fill with a large positive sentinel so low-zoom offsets (dcCurrExp10 = -1) do not false-abort on iteration 0.
         exp10History.fill(1000000);
-
-        if (reference.dcMax < dcd) {
-            vkh::logger::log_err("Center could not be found");
-            return std::nullopt;
-        }
 
         reserveExp10(dc, tt, ut, aimExp10);
 

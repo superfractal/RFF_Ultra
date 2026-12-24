@@ -1,4 +1,8 @@
+//
 // Modified by Gemini 4 Neon on 2026-11-24, 2026-11-25, 2026-11-27, 2026-11-28, 2026-12-04
+// Modified by GPT-6 on 2026-12-24
+//
+
 #include <fex.glsl>
 #include <mpa.glsl>
 #include <uint128.glsl>
@@ -84,31 +88,5 @@ layout (std430, set = DESC_RENDER_META, binding = 8) readonly buffer ATMeta {
     float sqr_escape_radius;
     uint enabled;
 } at_meta;
-
-struct TileSAHeader {
-    uint enabled;
-    uint degree;
-    uint tiles_x;
-    uint tiles_y;
-    float eps;
-    uint max_steps;
-    uint _pad0;
-    uint _pad1;
-};
-
-struct FexTileSAEntry {
-    uint64_t skip_iter;
-    uint64_t skip_ref_iter;
-    FexComplex dz_mid;
-    Fex scale_s;
-    uint _pad0;
-    uint _pad1;
-    vec2 tb[12];
-};
-
-layout (std430, set = DESC_RENDER_META, binding = 9) buffer TileSAMeta {
-    TileSAHeader header;
-    FexTileSAEntry entries[];
-} tile_sa;
 
 #endif
